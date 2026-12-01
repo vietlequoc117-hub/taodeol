@@ -96,12 +96,13 @@ service cloud.firestore {
     }
 
     function isValidResult(data) {
-      return data.keys().hasAll(['examId', 'examOwnerId', 'name', 'className', 'score', 'correctP1', 'correctP2', 'correctP3', 'date', 'answers', 'examType']) &&
-             data.keys().hasOnly(['examId', 'examOwnerId', 'name', 'className', 'score', 'correctP1', 'correctP2', 'correctP3', 'date', 'answers', 'examType']) &&
+      return data.keys().hasAll(['examId', 'examOwnerId', 'name', 'className', 'school', 'score', 'correctP1', 'correctP2', 'correctP3', 'date', 'answers', 'examType']) &&
+             data.keys().hasOnly(['examId', 'examOwnerId', 'name', 'className', 'school', 'score', 'correctP1', 'correctP2', 'correctP3', 'date', 'answers', 'examType']) &&
              isValidId(data.examId) &&
              data.examOwnerId is string && data.examOwnerId.size() >= 1 && data.examOwnerId.size() <= 128 &&
              data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
              data.className is string && data.className.size() >= 1 && data.className.size() <= 50 &&
+             data.school is string && data.school.size() >= 1 && data.school.size() <= 150 &&
              data.score is number && data.score >= 0 && data.score <= 100 &&
              data.correctP1 is number && data.correctP1 >= 0 && data.correctP1 <= 200 &&
              data.correctP2 is number && data.correctP2 >= 0 && data.correctP2 <= 200 &&

@@ -59,6 +59,11 @@
           "maxLength": 50,
           "description": "Student class name"
         },
+        "school": {
+          "type": "string",
+          "maxLength": 150,
+          "description": "Student school name"
+        },
         "score": {
           "type": "number",
           "description": "Total computed score"
@@ -85,6 +90,7 @@
         "examOwnerId",
         "name",
         "className",
+        "school",
         "score",
         "correctP1",
         "correctP2",
