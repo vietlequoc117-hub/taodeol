@@ -2,58 +2,169 @@
   "entities": {
     "Exam": {
       "title": "Exam",
-      "description": "An exam uploaded by the admin",
+      "description": "An exam uploaded by an admin or an authorized teacher",
       "type": "object",
       "properties": {
-        "adminId": { "type": "string", "description": "UID of the admin who uploaded it" },
-        "createdAt": { "type": "number", "description": "Timestamp of creation" },
-        "examData": { "type": "string", "description": "JSON stringified exam data" },
-        "title": { "type": "string", "description": "Title of the exam (e.g. filename)" }
+        "adminId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID of the admin or teacher who uploaded the exam"
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of exam creation"
+        },
+        "data": {
+          "type": "string",
+          "maxLength": 1000000,
+          "description": "JSON stringified exam content"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Title of the exam"
+        },
+        "examType": {
+          "type": "string",
+          "enum": ["1", "2", "3"],
+          "description": "Scoring format type (1, 2, or 3)"
+        }
       },
-      "required": ["adminId", "createdAt", "examData", "title"]
+      "required": ["adminId", "createdAt", "data", "title", "examType"]
     },
     "Result": {
       "title": "Result",
-      "description": "A student's exam result",
+      "description": "A student's submitted exam result",
       "type": "object",
       "properties": {
-        "examId": { "type": "string", "description": "ID of the exam taken" },
-        "studentId": { "type": "string", "description": "UID of the student" },
-        "studentName": { "type": "string", "description": "Name of the student" },
-        "className": { "type": "string", "description": "Class of the student" },
-        "score": { "type": "number", "description": "Total score" },
+        "examId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID of the exam taken"
+        },
+        "examOwnerId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID of the admin or teacher who owns the exam"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Student full name"
+        },
+        "className": {
+          "type": "string",
+          "maxLength": 50,
+          "description": "Student class name"
+        },
+        "score": {
+          "type": "number",
+          "description": "Total computed score"
+        },
         "correctP1": { "type": "number" },
         "correctP2": { "type": "number" },
         "correctP3": { "type": "number" },
-        "detailedResults": { "type": "string", "description": "JSON stringified detailed results" },
-        "submittedAt": { "type": "number" }
+        "date": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of submission"
+        },
+        "answers": {
+          "type": "object",
+          "description": "Map of student answers for Part I, II, III"
+        },
+        "examType": {
+          "type": "string",
+          "enum": ["1", "2", "3"]
+        }
       },
-      "required": ["examId", "studentId", "studentName", "className", "score", "submittedAt"]
+      "required": [
+        "examId",
+        "examOwnerId",
+        "name",
+        "className",
+        "score",
+        "correctP1",
+        "correctP2",
+        "correctP3",
+        "date",
+        "answers",
+        "examType"
+      ]
     },
     "User": {
       "title": "User",
-      "description": "User profile (admin or student)",
+      "description": "User profile (admin, teacher, or student)",
       "type": "object",
       "properties": {
-        "role": { "type": "string", "enum": ["admin", "student"] },
-        "email": { "type": "string" },
-        "name": { "type": "string" }
+        "role": {
+          "type": "string",
+          "enum": ["admin", "teacher", "student"]
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        }
       },
-      "required": ["role", "email"]
+      "required": ["role", "email", "name"]
+    },
+    "Teacher": {
+      "title": "Teacher",
+      "description": "Authorized teacher allowlist record managed solely by admins",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$",
+          "description": "Normalized lowercase Google email of the teacher"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional display name for the teacher"
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the teacher account created by the admin"
+        },
+        "addedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID of the admin who granted teacher permission"
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when permission was granted"
+        }
+      },
+      "required": ["email", "name", "uid", "addedBy", "createdAt"]
     }
   },
   "firestore": {
     "exams/{examId}": {
       "schema": { "$ref": "#/entities/Exam" },
-      "description": "Exams created by admins"
+      "description": "Exams created by admins or authorized teachers"
     },
     "results/{resultId}": {
       "schema": { "$ref": "#/entities/Result" },
-      "description": "Results submitted by students"
+      "description": "Exam results submitted by students, scoped by examOwnerId"
     },
     "users/{userId}": {
       "schema": { "$ref": "#/entities/User" },
       "description": "User profiles"
+    },
+    "teachers/{teacherEmail}": {
+      "schema": { "$ref": "#/entities/Teacher" },
+      "description": "Admin-managed teacher authorization allowlist keyed by lowercase email"
     }
   }
 }

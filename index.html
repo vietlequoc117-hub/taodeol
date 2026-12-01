@@ -32,8 +32,17 @@
 
     <script type="module">
       import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-      import { getAuth, signInWithPopup, GoogleAuthProvider, signOut } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+      import {
+        getAuth,
+        signInWithPopup,
+        GoogleAuthProvider,
+        signOut,
+        createUserWithEmailAndPassword,
+        signInWithEmailAndPassword,
+        sendPasswordResetEmail
+      } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
       import { getFirestore, collection, addDoc, getDoc, getDocs, doc, setDoc, query, where, orderBy, deleteDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+      import * as XLSX from "xlsx";
 
       const firebaseConfig = {
         projectId: "gen-lang-client-0573885621",
@@ -46,13 +55,19 @@
 
       const app = initializeApp(firebaseConfig);
       const auth = getAuth(app);
+      const secondaryApp = initializeApp(firebaseConfig, "teacher-creator");
+      const secondaryAuth = getAuth(secondaryApp);
       const db = getFirestore(app, "ai-studio-5cf3ce3b-130b-466b-9ae9-5cf7ba3aa2ec");
 
       window.auth = auth;
+      window.secondaryAuth = secondaryAuth;
       window.db = db;
       window.signInWithPopup = signInWithPopup;
       window.GoogleAuthProvider = GoogleAuthProvider;
       window.signOut = signOut;
+      window.createUserWithEmailAndPassword = createUserWithEmailAndPassword;
+      window.signInWithEmailAndPassword = signInWithEmailAndPassword;
+      window.sendPasswordResetEmail = sendPasswordResetEmail;
       window.collection = collection;
       window.addDoc = addDoc;
       window.getDoc = getDoc;
@@ -103,6 +118,7 @@
         if (!line) return false;
         const trimmed = line.trim();
         if (!trimmed) return false;
+        if (/^[•◦▪●]\s+/.test(trimmed)) return false;
         if (trimmed.includes("[[IMG") || trimmed.includes("[IMG]")) return false;
         // Common SQL statements or clauses
         if (/^(CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+|SELECT\s+|FROM\s+|WHERE\s+|GROUP\s+BY|ORDER\s+BY|HAVING\s+|SET\s+|JOIN\s+|INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN)\b/i.test(trimmed)) return true;
@@ -418,6 +434,62 @@
         });
       }
 
+      function renderPlainTextWithBullets(text, isInsideTableCell = false) {
+        if (text === null || text === undefined) return "";
+        const str = String(text);
+        if (isInsideTableCell || !/^\s*[•◦▪●]\s+/m.test(str)) {
+          return escapeHtml(str);
+        }
+
+        const lines = str.split(/\r?\n/);
+        const segments = [];
+        let curSegment = null;
+
+        lines.forEach((line) => {
+          const bulletMatch = line.match(/^\s*[•◦▪●]\s+(.*)$/);
+          if (bulletMatch) {
+            if (!curSegment || curSegment.type !== "bullets") {
+              curSegment = { type: "bullets", items: [] };
+              segments.push(curSegment);
+            }
+            curSegment.items.push(bulletMatch[1]);
+          } else {
+            if (!curSegment || curSegment.type !== "text") {
+              curSegment = { type: "text", lines: [] };
+              segments.push(curSegment);
+            }
+            curSegment.lines.push(line);
+          }
+        });
+
+        let out = "";
+        segments.forEach((seg, idx) => {
+          if (seg.type === "bullets") {
+            const itemsHtml = seg.items
+              .map(
+                (itemText) =>
+                  `<div class="flex items-start gap-2.5 leading-relaxed"><span class="select-none shrink-0 leading-relaxed">•</span><span class="min-w-0 flex-1">${escapeHtml(itemText)}</span></div>`
+              )
+              .join("");
+            out += `<div class="my-2 space-y-1.5 pl-5 sm:pl-7 whitespace-normal">${itemsHtml}</div>`;
+          } else {
+            let chunk = seg.lines.join("\n");
+            // Trim redundant newlines immediately bordering a block bullet container
+            if (idx > 0 && segments[idx - 1].type === "bullets") {
+              chunk = chunk.replace(/^\n+/, "");
+            }
+            if (idx < segments.length - 1 && segments[idx + 1].type === "bullets") {
+              chunk = chunk.replace(/\n+$/, "");
+            }
+            if (chunk) {
+              out += escapeHtml(chunk);
+            }
+          }
+        });
+
+        return out;
+      }
+
       function renderTextWithImages(text, isInsideTableCell = false) {
         if (text === null || text === undefined) return "";
         const str = String(text);
@@ -429,7 +501,7 @@
         while ((match = imgRegex.exec(str)) !== null) {
           const before = str.slice(lastIdx, match.index).replace(/\n+$/, "");
           if (before) {
-            out += escapeHtml(before);
+            out += renderPlainTextWithBullets(before, isInsideTableCell);
           }
           let rawSrc = (match[1] || match[2] || "").trim();
           if (/^data:image\//i.test(rawSrc)) {
@@ -447,7 +519,7 @@
 
         const after = str.slice(lastIdx).replace(/^\n+/, lastIdx > 0 ? "" : "$&");
         if (after) {
-          out += escapeHtml(after);
+          out += renderPlainTextWithBullets(after, isInsideTableCell);
         }
         return out;
       }
@@ -1849,12 +1921,18 @@
         score: 0,
         results: null,
         examId: null,
+        examOwnerId: null,
         examData: examData,
         isAdmin: false,
+        isTeacher: false,
+        userRole: null,
         user: null,
+        teachers: [],
+        lastCreatedTeacher: null,
         allResults: [],
         part2Track: "cs"
       };
+      window.state = state;
 
       function render() {
         const app = document.getElementById("app");
@@ -1862,6 +1940,8 @@
           app.innerHTML = renderRoleSelection();
         } else if (state.screen === "enter_exam_id") {
           app.innerHTML = renderEnterExamId();
+        } else if (state.screen === "teacher_login") {
+          app.innerHTML = renderTeacherLogin();
         } else if (state.screen === "admin_login") {
           app.innerHTML = renderAdminLogin();
         } else if (state.screen === "admin_dashboard") {
@@ -1920,8 +2000,10 @@
           const docRef = window.doc(window.db, "exams", examId);
           const docSnap = await window.getDoc(docRef);
           if (docSnap.exists()) {
+            const examDocData = docSnap.data();
             state.examId = examId;
-            state.examData = ensureExamContentIntegrity(JSON.parse(docSnap.data().data));
+            state.examOwnerId = examDocData.adminId || "";
+            state.examData = ensureExamContentIntegrity(JSON.parse(examDocData.data));
             setScreen('login');
           } else {
             showAlert("Mã bài thi không hợp lệ hoặc không tồn tại!");
@@ -1935,12 +2017,25 @@
       window.verifyExamId = verifyExamId;
 
       function setScreen(screenName) {
+        if (screenName !== "exam" && state.timerInterval) {
+          clearInterval(state.timerInterval);
+          state.timerInterval = null;
+        }
         state.screen = screenName;
         render();
         window.scrollTo(0, 0);
       }
 
+      function exitExamToAdmin() {
+        if (state.timerInterval) {
+          clearInterval(state.timerInterval);
+          state.timerInterval = null;
+        }
+        setScreen("admin_dashboard");
+      }
+
       window.setScreen = setScreen;
+      window.exitExamToAdmin = exitExamToAdmin;
       window.render = render;
       window.showAlert = showAlert;
       window.showConfirm = showConfirm;
@@ -1961,6 +2056,10 @@
                                 <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 14l9-5-9-5-9 5 9 5z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 14l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 14l9-5-9-5-9 5 9 5zm0 0l6.16-3.422a12.083 12.083 0 01.665 6.479A11.952 11.952 0 0012 20.055a11.952 11.952 0 00-6.824-2.998 12.078 12.078 0 01.665-6.479L12 14zm-4 6v-7.5l4-2.222"></path></svg>
                                 HỌC SINH ĐĂNG NHẬP
                             </button>
+                            <button onclick="teacherLoginClick()" class="w-full bg-emerald-600 text-white font-bold py-4 rounded-xl hover:bg-emerald-700 transition duration-200 shadow-md flex items-center justify-center">
+                                <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path></svg>
+                                GIÁO VIÊN ĐĂNG NHẬP
+                            </button>
                             <button onclick="adminLoginClick()" class="w-full bg-gray-800 text-white font-bold py-4 rounded-xl hover:bg-gray-900 transition duration-200 shadow-md flex items-center justify-center">
                                 <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
                                 QUẢN TRỊ VIÊN (ADMIN)
@@ -1975,58 +2074,430 @@
         setScreen("enter_exam_id");
       }
 
+      async function logoutStaff() {
+        try {
+          await signOut(auth);
+        } catch (err) {
+          console.error(err);
+        }
+        state.isAdmin = false;
+        state.isTeacher = false;
+        state.userRole = null;
+        state.user = null;
+        state.adminExams = [];
+        state.teachers = [];
+        state.lastCreatedTeacher = null;
+        state.allResults = [];
+        setScreen("role_selection");
+      }
+
       async function adminLoginClick() {
         try {
           const provider = new GoogleAuthProvider();
           const result = await signInWithPopup(auth, provider);
           const user = result.user;
-          
-          // Check if admin
+
           const userDoc = await getDoc(doc(db, "users", user.uid));
           let isAdmin = false;
-          
-          if (userDoc.exists() && userDoc.data().role === 'admin') {
+
+          if (userDoc.exists() && userDoc.data().role === "admin") {
             isAdmin = true;
           } else if (user.email === "vietlequoc117@gmail.com" && user.emailVerified) {
             isAdmin = true;
-            // Bootstrap admin
             await setDoc(doc(db, "users", user.uid), {
-              role: 'admin',
+              role: "admin",
               email: user.email,
-              name: user.displayName
+              name: (user.displayName || user.email || "Admin").slice(0, 120)
             });
           }
-          
+
           if (isAdmin) {
             state.isAdmin = true;
+            state.isTeacher = false;
+            state.userRole = "admin";
             state.user = user;
-            fetchAdminExams();
+            await fetchTeachers(false);
+            await fetchAdminExams();
           } else {
-            showAlert("Tài khoản của bạn không có quyền Quản trị viên.");
-            signOut(auth);
+            const emailLower = (user.email || "").trim().toLowerCase();
+            let isAllowedTeacher = false;
+            if (emailLower && user.emailVerified) {
+              try {
+                const tDoc = await getDoc(doc(db, "teachers", emailLower));
+                isAllowedTeacher = tDoc.exists();
+              } catch (_) {}
+            }
+            if (isAllowedTeacher) {
+              showAlert("Tài khoản của bạn được cấp quyền Giáo viên. Vui lòng chọn nút 'GIÁO VIÊN ĐĂNG NHẬP' và đăng nhập bằng email + mật khẩu được cấp.");
+            } else {
+              showAlert("Tài khoản của bạn không có quyền Quản trị viên.");
+            }
+            await signOut(auth);
           }
         } catch (error) {
           console.error(error);
-          showAlert("Lỗi đăng nhập: " + error.message);
+          showAlert("Lỗi đăng nhập: " + escapeHtml(error.message));
         }
       }
 
+      function teacherLoginClick() {
+        setScreen("teacher_login");
+      }
+
+      function renderTeacherLogin() {
+        return `
+                <div class="min-h-screen flex items-center justify-center bg-emerald-50 px-4">
+                    <div class="bg-white p-8 rounded-2xl shadow-xl max-w-md w-full border border-emerald-100">
+                        <div class="mb-6">
+                            <button onclick="setScreen('role_selection')" class="text-gray-500 hover:text-gray-800 flex items-center text-sm font-medium transition">
+                                <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
+                                Quay lại
+                            </button>
+                        </div>
+                        <div class="text-center mb-7">
+                            <div class="bg-emerald-100 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4">
+                                <svg class="w-8 h-8 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path></svg>
+                            </div>
+                            <h1 class="text-2xl font-bold text-gray-800">GIÁO VIÊN ĐĂNG NHẬP</h1>
+                            <p class="text-gray-500 mt-2 text-sm">Nhập Email và Mật khẩu do Quản trị viên (Admin) cấp</p>
+                        </div>
+                        <form onsubmit="event.preventDefault(); submitTeacherLogin();" class="space-y-4">
+                            <div>
+                                <label class="block text-sm font-semibold text-gray-700 mb-1.5">Email Giáo viên</label>
+                                <input type="email" id="loginTeacherEmail" autocomplete="username" required class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none transition" placeholder="giaovien@gmail.com">
+                            </div>
+                            <div>
+                                <label class="block text-sm font-semibold text-gray-700 mb-1.5">Mật khẩu</label>
+                                <div class="relative">
+                                    <input type="password" id="loginTeacherPassword" autocomplete="current-password" required class="w-full px-4 py-3 pr-16 border border-gray-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none transition" placeholder="Nhập mật khẩu được cấp">
+                                    <button type="button" id="btnToggleTeacherPwd" onclick="toggleTeacherLoginPassword()" class="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-gray-500 hover:text-emerald-700 px-2 py-1">Hiện</button>
+                                </div>
+                            </div>
+                            <button type="submit" id="btnTeacherLoginSubmit" class="w-full bg-emerald-600 text-white font-bold py-3.5 rounded-xl hover:bg-emerald-700 transition duration-200 shadow-md hover:shadow-lg mt-2">
+                                ĐĂNG NHẬP
+                            </button>
+                        </form>
+                        <p class="text-xs text-gray-400 text-center mt-5">Nếu quên mật khẩu, vui lòng liên hệ Quản trị viên để được gửi link đặt lại mật khẩu.</p>
+                    </div>
+                </div>
+            `;
+      }
+
+      function toggleTeacherLoginPassword() {
+        const input = document.getElementById("loginTeacherPassword");
+        const btn = document.getElementById("btnToggleTeacherPwd");
+        if (!input || !btn) return;
+        if (input.type === "password") {
+          input.type = "text";
+          btn.textContent = "Ẩn";
+        } else {
+          input.type = "password";
+          btn.textContent = "Hiện";
+        }
+      }
+
+      async function submitTeacherLogin() {
+        const emailEl = document.getElementById("loginTeacherEmail");
+        const pwdEl = document.getElementById("loginTeacherPassword");
+        const submitBtn = document.getElementById("btnTeacherLoginSubmit");
+
+        const emailLower = (emailEl ? emailEl.value : "").trim().toLowerCase();
+        const password = pwdEl ? pwdEl.value : "";
+
+        if (!emailLower || !password) {
+          showAlert("Vui lòng nhập đầy đủ Email và Mật khẩu!");
+          return;
+        }
+
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = "ĐANG ĐĂNG NHẬP...";
+        }
+
+        try {
+          const cred = await signInWithEmailAndPassword(auth, emailLower, password);
+          const user = cred.user;
+
+          const teacherDoc = await getDoc(doc(db, "teachers", emailLower));
+          const teacherData = teacherDoc.exists() ? teacherDoc.data() : null;
+          const uidMatches = teacherData && (!teacherData.uid || teacherData.uid === user.uid);
+
+          if (teacherDoc.exists() && uidMatches) {
+            state.isAdmin = false;
+            state.isTeacher = true;
+            state.userRole = "teacher";
+            state.user = user;
+            state.teachers = [];
+            state.lastCreatedTeacher = null;
+            await fetchAdminExams();
+          } else {
+            await signOut(auth);
+            showAlert("Tài khoản này chưa được cấp quyền Giáo viên hoặc đã bị Quản trị viên thu hồi quyền.");
+          }
+        } catch (error) {
+          console.error("Teacher login error:", error);
+          const code = error && error.code ? error.code : "";
+          if (code === "auth/operation-not-allowed") {
+            showAlert("Đăng nhập bằng Email/Mật khẩu chưa được bật trong Firebase.\n\nQuản trị viên cần vào Firebase Console → Authentication → Sign-in method và bật mục 'Email/Password'.");
+          } else if (
+            code === "auth/invalid-credential" ||
+            code === "auth/wrong-password" ||
+            code === "auth/user-not-found" ||
+            code === "auth/invalid-email"
+          ) {
+            showAlert("Email hoặc mật khẩu không chính xác. Vui lòng kiểm tra lại thông tin do Quản trị viên cấp.");
+          } else if (code === "auth/too-many-requests") {
+            showAlert("Bạn đã đăng nhập sai quá nhiều lần. Vui lòng chờ ít phút rồi thử lại.");
+          } else {
+            showAlert("Lỗi đăng nhập Giáo viên: " + escapeHtml(error.message || "Không xác định"));
+          }
+        } finally {
+          const btn = document.getElementById("btnTeacherLoginSubmit");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "ĐĂNG NHẬP";
+          }
+        }
+      }
+
+      function generateTeacherPassword() {
+        const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+        const lower = "abcdefghijkmnopqrstuvwxyz";
+        const digits = "23456789";
+        const symbols = "@#$%&*";
+        const all = upper + lower + digits + symbols;
+        const pick = (chars) => {
+          const arr = new Uint32Array(1);
+          window.crypto.getRandomValues(arr);
+          return chars[arr[0] % chars.length];
+        };
+        const chars = [pick(upper), pick(upper), pick(lower), pick(lower), pick(lower), pick(digits), pick(digits), pick(symbols), pick(all), pick(all)];
+        for (let i = chars.length - 1; i > 0; i--) {
+          const arr = new Uint32Array(1);
+          window.crypto.getRandomValues(arr);
+          const j = arr[0] % (i + 1);
+          [chars[i], chars[j]] = [chars[j], chars[i]];
+        }
+        const pwd = chars.join("");
+        const pwdInput = document.getElementById("teacherPasswordInput");
+        if (pwdInput) {
+          pwdInput.type = "text";
+          pwdInput.value = pwd;
+          pwdInput.focus();
+        }
+      }
+
+      function copyLastCreatedTeacherCredentials() {
+        if (!state.lastCreatedTeacher) return;
+        const { email, password } = state.lastCreatedTeacher;
+        const text = `Tài khoản Giáo viên Hệ thống thi trực tuyến\nEmail: ${email}\nMật khẩu: ${password}`;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard
+            .writeText(text)
+            .then(() => showAlert("Đã copy Email và Mật khẩu Giáo viên để gửi cho giáo viên!"))
+            .catch(() => fallbackCopyText(text));
+        } else {
+          fallbackCopyText(text);
+        }
+      }
+
+      function fallbackCopyText(text) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        showAlert("Đã copy Email và Mật khẩu Giáo viên!");
+      }
+
+      function dismissLastCreatedTeacher() {
+        state.lastCreatedTeacher = null;
+        render();
+      }
+
+      async function fetchTeachers(shouldRender = true) {
+        if (!state.isAdmin) return;
+        try {
+          const snapshot = await getDocs(collection(db, "teachers"));
+          state.teachers = [];
+          snapshot.forEach((docSnap) => {
+            state.teachers.push({ id: docSnap.id, ...docSnap.data() });
+          });
+          state.teachers.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+          if (shouldRender && state.screen === "admin_dashboard") {
+            render();
+          }
+        } catch (error) {
+          console.error("Error fetching teachers:", error);
+        }
+      }
+
+      async function addTeacher() {
+        if (!state.isAdmin) {
+          showAlert("Chỉ Quản trị viên (Admin) mới có quyền cấp tài khoản Giáo viên.");
+          return;
+        }
+        const emailInput = document.getElementById("teacherEmailInput");
+        const passwordInput = document.getElementById("teacherPasswordInput");
+        const nameInput = document.getElementById("teacherNameInput");
+        const addBtn = document.getElementById("btnAddTeacher");
+
+        const email = (emailInput ? emailInput.value : "").trim().toLowerCase();
+        const password = (passwordInput ? passwordInput.value : "").trim();
+        const name = (nameInput ? nameInput.value : "").trim().slice(0, 120);
+
+        if (!/^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/.test(email) || email.length > 128) {
+          showAlert("Vui lòng nhập đúng định dạng email của giáo viên (ví dụ: giaovien@gmail.com).");
+          return;
+        }
+        if (email === "vietlequoc117@gmail.com") {
+          showAlert("Email này đã là tài khoản Quản trị viên (Admin).");
+          return;
+        }
+        if (password.length < 6 || password.length > 64) {
+          showAlert("Vui lòng nhập mật khẩu cấp cho giáo viên (từ 6 đến 64 ký tự) hoặc nhấn nút 'Tạo MK'.");
+          return;
+        }
+
+        if (addBtn) {
+          addBtn.disabled = true;
+          addBtn.textContent = "Đang tạo...";
+        }
+
+        try {
+          let teacherUid = "";
+          try {
+            const cred = await createUserWithEmailAndPassword(secondaryAuth, email, password);
+            teacherUid = cred.user.uid;
+            await signOut(secondaryAuth);
+          } catch (authErr) {
+            const code = authErr && authErr.code ? authErr.code : "";
+            if (code === "auth/email-already-in-use") {
+              try {
+                const existingCred = await signInWithEmailAndPassword(secondaryAuth, email, password);
+                teacherUid = existingCred.user.uid;
+                await signOut(secondaryAuth);
+              } catch (_) {
+                showAlert(
+                  `Email ${escapeHtml(email)} đã từng được tạo tài khoản với mật khẩu khác.\n\nHãy nhập đúng mật khẩu cũ để kích hoạt lại, hoặc gửi link đặt lại mật khẩu / xóa tài khoản cũ trong Firebase Console → Authentication → Users rồi tạo lại.`
+                );
+                return;
+              }
+            } else if (code === "auth/operation-not-allowed") {
+              showAlert(
+                "Chức năng tạo tài khoản bằng Email/Mật khẩu chưa được bật trong Firebase.\n\nVui lòng vào Firebase Console → Authentication → Sign-in method → bật 'Email/Password', sau đó nhấn Cấp tài khoản lại."
+              );
+              return;
+            } else if (code === "auth/weak-password") {
+              showAlert("Mật khẩu quá yếu. Vui lòng nhập mật khẩu dài ít nhất 6 ký tự.");
+              return;
+            } else {
+              throw authErr;
+            }
+          }
+
+          await setDoc(doc(db, "teachers", email), {
+            email,
+            name: name || email.split("@")[0],
+            uid: teacherUid,
+            addedBy: state.user.uid,
+            createdAt: new Date().toISOString()
+          });
+
+          state.lastCreatedTeacher = {
+            email,
+            password,
+            name: name || email.split("@")[0]
+          };
+
+          if (emailInput) emailInput.value = "";
+          if (passwordInput) passwordInput.value = "";
+          if (nameInput) nameInput.value = "";
+
+          await fetchTeachers(true);
+          showAlert(
+            `Đã cấp tài khoản Giáo viên thành công!\n\nEmail: ${escapeHtml(email)}\nMật khẩu: ${escapeHtml(password)}\n\nHãy gửi thông tin này cho giáo viên để đăng nhập tại mục 'GIÁO VIÊN ĐĂNG NHẬP'.`
+          );
+        } catch (error) {
+          console.error("Error adding teacher:", error);
+          showAlert("Lỗi khi cấp tài khoản Giáo viên: " + escapeHtml(error.message || "Không xác định"));
+        } finally {
+          const btn = document.getElementById("btnAddTeacher");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Cấp tài khoản";
+          }
+        }
+      }
+
+      async function resetTeacherPasswordByIndex(index) {
+        if (!state.isAdmin) return;
+        const teacher = state.teachers && state.teachers[index];
+        if (!teacher || !teacher.email) return;
+
+        showConfirm(`Gửi email đặt lại mật khẩu mới tới "${escapeHtml(teacher.email)}"?`, async () => {
+          try {
+            await sendPasswordResetEmail(auth, teacher.email);
+            showAlert(`Đã gửi link đặt lại mật khẩu tới email ${escapeHtml(teacher.email)}. Giáo viên hãy kiểm tra hộp thư (hoặc mục Spam) để đổi mật khẩu mới.`);
+          } catch (error) {
+            console.error("Error sending password reset email:", error);
+            if (error && error.code === "auth/operation-not-allowed") {
+              showAlert("Vui lòng bật mục 'Email/Password' trong Firebase Console → Authentication → Sign-in method trước.");
+            } else {
+              showAlert("Lỗi gửi link đặt lại mật khẩu: " + escapeHtml(error.message || "Không xác định"));
+            }
+          }
+        });
+      }
+
+      async function removeTeacherByIndex(index) {
+        if (!state.isAdmin) return;
+        const teacher = state.teachers && state.teachers[index];
+        if (!teacher || !teacher.email) return;
+
+        showConfirm(`Bạn có chắc chắn muốn thu hồi quyền Giáo viên của "${escapeHtml(teacher.email)}"?`, async () => {
+          try {
+            await deleteDoc(doc(db, "teachers", teacher.email));
+            if (state.lastCreatedTeacher && state.lastCreatedTeacher.email === teacher.email) {
+              state.lastCreatedTeacher = null;
+            }
+            await fetchTeachers(true);
+            showAlert(`Đã thu hồi quyền Giáo viên của ${escapeHtml(teacher.email)}.`);
+          } catch (error) {
+            console.error("Error removing teacher:", error);
+            showAlert("Lỗi khi thu hồi quyền: " + escapeHtml(error.message || "Không xác định"));
+          }
+        });
+      }
+
       window.studentLoginClick = studentLoginClick;
+      window.teacherLoginClick = teacherLoginClick;
+      window.submitTeacherLogin = submitTeacherLogin;
+      window.toggleTeacherLoginPassword = toggleTeacherLoginPassword;
+      window.generateTeacherPassword = generateTeacherPassword;
+      window.copyLastCreatedTeacherCredentials = copyLastCreatedTeacherCredentials;
+      window.dismissLastCreatedTeacher = dismissLastCreatedTeacher;
       window.adminLoginClick = adminLoginClick;
+      window.logoutStaff = logoutStaff;
+      window.fetchTeachers = fetchTeachers;
+      window.addTeacher = addTeacher;
+      window.resetTeacherPasswordByIndex = resetTeacherPasswordByIndex;
+      window.removeTeacherByIndex = removeTeacherByIndex;
 
       async function fetchAdminExams() {
         try {
-          // Remove orderBy to avoid index requirement if not created yet
+          // Each admin or teacher only lists exams uploaded by their own UID
           const q = query(collection(db, "exams"), where("adminId", "==", state.user.uid));
           const snapshot = await getDocs(q);
           state.adminExams = [];
-          snapshot.forEach(doc => {
-            state.adminExams.push({ id: doc.id, ...doc.data() });
+          snapshot.forEach(docSnap => {
+            state.adminExams.push({ id: docSnap.id, ...docSnap.data() });
           });
-          
+
           // Sort manually in memory to ensure latest is first without needing Firestore index
           state.adminExams.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-          
+
           setScreen("admin_dashboard");
         } catch (error) {
           console.error(error);
@@ -2043,40 +2514,127 @@
       }
 
       function renderAdminDashboard() {
-        let html = `
-                <div class="min-h-screen bg-gray-50 pb-24">
-                    <div class="bg-gray-800 text-white shadow-md">
-                        <div class="max-w-6xl mx-auto px-4 py-4 flex justify-between items-center">
-                            <div class="flex items-center">
-                                <svg class="w-6 h-6 mr-2 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
-                                <h1 class="text-xl font-bold">Bảng Điều Khiển Admin</h1>
+        const isAdminRole = Boolean(state.isAdmin);
+        const headerBg = isAdminRole ? "bg-gray-800" : "bg-emerald-800";
+        const dashboardTitle = isAdminRole ? "Bảng Điều Khiển Admin" : "Bảng Điều Khiển Giáo Viên";
+        const roleBadge = isAdminRole
+          ? `<span class="ml-2.5 px-2 py-0.5 text-xs font-semibold rounded bg-blue-500/20 text-blue-200 border border-blue-400/30">Admin</span>`
+          : `<span class="ml-2.5 px-2 py-0.5 text-xs font-semibold rounded bg-emerald-500/20 text-emerald-100 border border-emerald-400/30">Giáo viên</span>`;
+
+        const teachersListHtml =
+          state.teachers && state.teachers.length > 0
+            ? state.teachers
+                .map(
+                  (t, idx) => `
+                  <tr class="hover:bg-gray-50 transition">
+                      <td class="py-2.5 px-4 text-gray-500 text-sm">${idx + 1}</td>
+                      <td class="py-2.5 px-4 text-gray-800 font-medium text-sm">${escapeHtml(t.email || "")}</td>
+                      <td class="py-2.5 px-4 text-gray-600 text-sm">${escapeHtml(t.name || "")}</td>
+                      <td class="py-2.5 px-4 text-gray-500 text-sm">${t.createdAt ? new Date(t.createdAt).toLocaleString("vi-VN") : ""}</td>
+                      <td class="py-2.5 px-4 text-right space-x-1.5 whitespace-nowrap">
+                          <button onclick="resetTeacherPasswordByIndex(${idx})" class="bg-amber-100 text-amber-800 hover:bg-amber-200 px-2.5 py-1 rounded text-xs sm:text-sm font-medium transition">Gửi link đổi MK</button>
+                          <button onclick="removeTeacherByIndex(${idx})" class="bg-red-100 text-red-700 hover:bg-red-200 px-2.5 py-1 rounded text-xs sm:text-sm font-medium transition">Thu hồi quyền</button>
+                      </td>
+                  </tr>
+                `
+                )
+                .join("")
+            : `<tr><td colspan="5" class="py-5 text-center text-gray-400 text-sm">Chưa cấp tài khoản cho giáo viên nào.</td></tr>`;
+
+        const lastCreatedBannerHtml = state.lastCreatedTeacher
+          ? `
+                        <div class="mb-4 p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                            <div class="text-sm text-emerald-900">
+                                <span class="font-semibold">Tài khoản vừa tạo:</span>
+                                <span class="ml-2">Email: <code class="bg-white px-1.5 py-0.5 rounded border border-emerald-200 font-mono text-xs">${escapeHtml(state.lastCreatedTeacher.email)}</code></span>
+                                <span class="ml-2">Mật khẩu: <code class="bg-white px-1.5 py-0.5 rounded border border-emerald-200 font-mono text-xs font-bold">${escapeHtml(state.lastCreatedTeacher.password)}</code></span>
                             </div>
-                            <button onclick="signOut(auth).then(() => setScreen('role_selection'))" class="text-gray-300 hover:text-white text-sm font-medium transition flex items-center">
-                                <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"></path></svg>
-                                Đăng xuất
-                            </button>
+                            <div class="flex items-center gap-2 shrink-0">
+                                <button onclick="copyLastCreatedTeacherCredentials()" class="bg-emerald-600 text-white hover:bg-emerald-700 px-3 py-1.5 rounded-lg text-xs font-semibold transition">Copy tài khoản & MK</button>
+                                <button onclick="dismissLastCreatedTeacher()" class="text-emerald-700 hover:text-emerald-900 px-2 py-1 text-xs font-medium">Ẩn</button>
+                            </div>
                         </div>
-                    </div>
-                    
-                    <div class="max-w-6xl mx-auto px-4 py-8">
-                        <!-- Vercel Domain Setting -->
+          `
+          : "";
+
+        const adminOnlyPanelsHtml = isAdminRole
+          ? `
+                        <!-- Vercel Domain Setting (Admin only) -->
                         <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5 mb-6 flex flex-col sm:flex-row items-start sm:items-center justify-between">
                             <div>
                                 <h3 class="text-lg font-bold text-gray-800">Cài đặt tên miền chia sẻ (Vercel)</h3>
                                 <p class="text-gray-500 text-sm mt-1">Nhập tên miền Vercel của bạn để tạo link thi nhanh cho học sinh (không cần đăng nhập Gmail).</p>
                             </div>
                             <div class="mt-4 sm:mt-0 w-full sm:w-auto flex">
-                                <input type="text" id="vercelDomain" placeholder="VD: https://my-app.vercel.app" class="px-4 py-2 border border-gray-300 rounded-l-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none w-full sm:w-64" value="${localStorage.getItem('vercelDomain') || ''}">
+                                <input type="text" id="vercelDomain" placeholder="VD: https://my-app.vercel.app" class="px-4 py-2 border border-gray-300 rounded-l-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none w-full sm:w-64" value="${escapeHtml(localStorage.getItem('vercelDomain') || '')}">
                                 <button onclick="saveVercelDomain()" class="bg-blue-600 text-white px-4 py-2 rounded-r-lg font-medium hover:bg-blue-700 transition">Lưu</button>
                             </div>
                         </div>
 
-                        <div class="flex justify-between items-end mb-6">
+                        <!-- Teacher Permission Management (Admin only) -->
+                        <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5 mb-6">
+                            <div class="mb-4">
+                                <h3 class="text-lg font-bold text-gray-800">Cấp tài khoản &amp; Mật khẩu Giáo viên</h3>
+                                <p class="text-gray-500 text-sm mt-1">Nhập email và mật khẩu để cấp tài khoản cho giáo viên. Giáo viên dùng email và mật khẩu này để đăng nhập, tự tải đề, copy link thi, tải bảng điểm (XLSX) và xóa đề của mình; không xem được đề của Admin.</p>
+                            </div>
+                            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 mb-4">
+                                <input type="email" id="teacherEmailInput" placeholder="Email giáo viên..." class="lg:col-span-4 px-3.5 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none">
+                                <div class="lg:col-span-3 flex">
+                                    <input type="text" id="teacherPasswordInput" placeholder="Mật khẩu cấp (≥ 6 ký tự)" class="w-full px-3 py-2 border border-gray-300 rounded-l-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none">
+                                    <button type="button" onclick="generateTeacherPassword()" class="bg-gray-100 border border-l-0 border-gray-300 text-gray-700 hover:bg-gray-200 px-2.5 py-2 rounded-r-lg text-xs font-semibold transition shrink-0" title="Tạo mật khẩu ngẫu nhiên">Tạo MK</button>
+                                </div>
+                                <input type="text" id="teacherNameInput" placeholder="Tên giáo viên (tùy chọn)" class="lg:col-span-3 px-3.5 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none">
+                                <button id="btnAddTeacher" onclick="addTeacher()" class="lg:col-span-2 bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-emerald-700 transition">Cấp tài khoản</button>
+                            </div>
+                            ${lastCreatedBannerHtml}
+                            <div class="overflow-x-auto border border-gray-200 rounded-lg">
+                                <table class="w-full text-left border-collapse">
+                                    <thead>
+                                        <tr class="bg-gray-50 border-b border-gray-200">
+                                            <th class="py-2.5 px-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">STT</th>
+                                            <th class="py-2.5 px-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Email Giáo viên</th>
+                                            <th class="py-2.5 px-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Tên hiển thị</th>
+                                            <th class="py-2.5 px-4 text-xs font-semibold text-gray-500 uppercase tracking-wider">Ngày cấp</th>
+                                            <th class="py-2.5 px-4 text-xs font-semibold text-gray-500 uppercase tracking-wider text-right">Thao tác</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody class="divide-y divide-gray-200">
+                                        ${teachersListHtml}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+          `
+          : "";
+
+        let html = `
+                <div class="min-h-screen bg-gray-50 pb-24">
+                    <div class="${headerBg} text-white shadow-md">
+                        <div class="max-w-6xl mx-auto px-4 py-4 flex justify-between items-center">
+                            <div class="flex items-center">
+                                <svg class="w-6 h-6 mr-2 text-blue-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
+                                <h1 class="text-lg sm:text-xl font-bold">${dashboardTitle}</h1>
+                                ${roleBadge}
+                            </div>
+                            <div class="flex items-center gap-4">
+                                <span class="hidden sm:inline text-xs text-gray-300">${escapeHtml(state.user?.email || "")}</span>
+                                <button onclick="logoutStaff()" class="text-gray-200 hover:text-white text-sm font-medium transition flex items-center">
+                                    <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"></path></svg>
+                                    Đăng xuất
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="max-w-6xl mx-auto px-4 py-8">
+                        ${adminOnlyPanelsHtml}
+
+                        <div class="flex flex-col md:flex-row md:justify-between md:items-end gap-4 mb-6">
                             <div>
-                                <h2 class="text-2xl font-bold text-gray-800">Danh sách đề thi</h2>
+                                <h2 class="text-2xl font-bold text-gray-800">${isAdminRole ? "Danh sách đề thi" : "Danh sách đề thi của tôi"}</h2>
                                 <p class="text-gray-500 mt-1">Tổng số đề thi: <span class="font-bold text-blue-600">${state.adminExams ? state.adminExams.length : 0}</span></p>
                             </div>
-                            <div class="flex space-x-3">
+                            <div class="flex flex-wrap gap-2 sm:gap-3">
                                 <button onclick="fetchAdminExams()" class="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded-lg font-medium hover:bg-gray-50 transition shadow-sm flex items-center">
                                     <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
                                     Cập nhật
@@ -2123,10 +2681,10 @@
             html += `
                         <tr class="hover:bg-gray-50 transition">
                             <td class="py-3 px-4 text-gray-500 text-sm">${idx + 1}</td>
-                            <td class="py-3 px-4 text-gray-800 font-medium text-sm">${exam.title || 'Đề thi ' + (idx + 1)}</td>
+                            <td class="py-3 px-4 text-gray-800 font-medium text-sm">${escapeHtml(exam.title || 'Đề thi ' + (idx + 1))}</td>
                             <td class="py-3 px-4 text-gray-600 text-sm">${new Date(exam.createdAt).toLocaleString('vi-VN')}</td>
                             <td class="py-3 px-4 text-center">
-                                <button onclick="copyToClipboard('${exam.id}')" class="text-blue-600 hover:text-blue-800 text-sm font-medium">${localStorage.getItem('vercelDomain') ? 'Copy Link Thi' : 'Copy Mã Bài Thi'}</button>
+                                <button onclick="copyToClipboard('${exam.id}')" class="text-blue-600 hover:text-blue-800 text-sm font-medium">Copy Link Thi</button>
                             </td>
                             <td class="py-3 px-4 text-center space-x-1">
                                 <button onclick="previewExam('${exam.id}')" class="bg-emerald-100 text-emerald-700 hover:bg-emerald-200 px-3 py-1 rounded text-sm font-medium transition">Xem đề / Thi thử</button>
@@ -2155,10 +2713,12 @@
           const docRef = window.doc(window.db, "exams", examId);
           const docSnap = await window.getDoc(docRef);
           if (docSnap.exists()) {
+            const examDocData = docSnap.data();
             state.examId = examId;
-            state.examData = ensureExamContentIntegrity(JSON.parse(docSnap.data().data));
+            state.examOwnerId = examDocData.adminId || "";
+            state.examData = ensureExamContentIntegrity(JSON.parse(examDocData.data));
             state.student.name = state.user?.displayName || "Giáo viên (Xem trước)";
-            state.student.className = "Admin";
+            state.student.className = state.isAdmin ? "Admin" : "Giáo viên";
             state.answers = { part1: {}, part2: {}, part3: {} };
             state.part2Track = "cs";
             state.timeLeft = 3600;
@@ -2201,16 +2761,11 @@
 
       function copyToClipboard(examId) {
         const vercelDomain = localStorage.getItem('vercelDomain');
-        let textToCopy = examId;
-        let alertMessage = "Đã copy mã bài thi: " + examId + "\\n\\nHãy gửi link ứng dụng (lấy từ nút Share ở góc trên bên phải của AI Studio) và mã bài thi này cho học sinh.";
-        
-        if (vercelDomain) {
-          // Clean up trailing slash
-          const cleanDomain = vercelDomain.endsWith('/') ? vercelDomain.slice(0, -1) : vercelDomain;
-          textToCopy = cleanDomain + "/?examId=" + examId;
-          alertMessage = "Đã copy link thi trực tiếp: " + textToCopy + "\\n\\nLưu ý: Nếu bạn vừa cập nhật tính năng mới trên AI Studio, hãy bấm nút 'Xem đề / Thi thử' ngay tại bảng này hoặc cập nhật (Deploy) bản mới lên Vercel để hiển thị đầy đủ hình ảnh.";
-        }
-        
+        const baseDomain = (vercelDomain && vercelDomain.trim()) ? vercelDomain.trim() : window.location.origin;
+        const cleanDomain = baseDomain.endsWith('/') ? baseDomain.slice(0, -1) : baseDomain;
+        const textToCopy = cleanDomain + "/?examId=" + examId;
+        const alertMessage = `Đã copy link thi trực tiếp:\n${textToCopy}\n\nMã bài thi: ${examId}`;
+
         navigator.clipboard.writeText(textToCopy).then(() => {
           showAlert(alertMessage);
         }).catch(err => {
@@ -2224,14 +2779,21 @@
       async function deleteExam(examId) {
         showConfirm("Bạn có chắc chắn muốn xóa đề thi này và toàn bộ kết quả liên quan?", async () => {
           try {
+            // Delete associated results scoped to owner when teacher
+            const resultsQuery =
+              state.isTeacher && !state.isAdmin
+                ? query(
+                    collection(db, "results"),
+                    where("examId", "==", examId),
+                    where("examOwnerId", "==", state.user.uid)
+                  )
+                : query(collection(db, "results"), where("examId", "==", examId));
+            const snapshot = await getDocs(resultsQuery);
+            await Promise.all(
+              snapshot.docs.map((docSnap) => deleteDoc(doc(db, "results", docSnap.id)))
+            );
+
             await deleteDoc(doc(db, "exams", examId));
-            
-            // Delete associated results
-            const q = query(collection(db, "results"), where("examId", "==", examId));
-            const snapshot = await getDocs(q);
-            snapshot.forEach(async (docSnap) => {
-              await deleteDoc(doc(db, "results", docSnap.id));
-            });
 
             showAlert("Đã xóa đề thi thành công.", () => {
               fetchAdminExams();
@@ -2247,12 +2809,20 @@
 
       async function viewExamResults(examId) {
         try {
-          const q = query(collection(db, "results"), where("examId", "==", examId), orderBy("date", "desc"));
+          const q =
+            state.isTeacher && !state.isAdmin
+              ? query(
+                  collection(db, "results"),
+                  where("examId", "==", examId),
+                  where("examOwnerId", "==", state.user.uid)
+                )
+              : query(collection(db, "results"), where("examId", "==", examId));
           const snapshot = await getDocs(q);
           state.allResults = [];
-          snapshot.forEach(doc => {
-            state.allResults.push({ id: doc.id, ...doc.data() });
+          snapshot.forEach((docSnap) => {
+            state.allResults.push({ id: docSnap.id, ...docSnap.data() });
           });
+          state.allResults.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
           state.currentViewExamId = examId;
           setScreen("admin_results");
         } catch (error) {
@@ -2288,9 +2858,9 @@
                                     <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
                                     Cập nhật
                                 </button>
-                                <button onclick="downloadDocx()" class="bg-green-600 text-white px-4 py-2 rounded-lg font-medium hover:bg-green-700 transition shadow-sm flex items-center">
+                                <button onclick="downloadXlsx()" class="bg-green-600 text-white px-4 py-2 rounded-lg font-medium hover:bg-green-700 transition shadow-sm flex items-center">
                                     <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
-                                    Tải bảng điểm (DOCX)
+                                    Tải bảng điểm (XLSX)
                                 </button>
                             </div>
                         </div>
@@ -2923,6 +3493,209 @@
         return examData;
       }
 
+      function extractPart2StemsFromHtml(processedHtml) {
+        const stems = [];
+        if (!processedHtml || typeof processedHtml !== "string") return stems;
+
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(processedHtml, "text/html");
+        const blocks = [];
+        const seenUlLi = new WeakSet();
+        const elements = doc.body.querySelectorAll("p, h1, h2, h3, h4, h5, h6, li, td");
+
+        elements.forEach((el) => {
+          const hasBlockChild = Array.from(el.children).some((child) =>
+            ["P", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "TD", "DIV", "TABLE", "TR", "TBODY"].includes(child.tagName)
+          );
+          if (hasBlockChild) return;
+
+          const parentLi = el.tagName === "LI" ? el : el.closest("li");
+          const isInsideUl = Boolean(parentLi && parentLi.parentElement && parentLi.parentElement.tagName === "UL");
+          let isFirstBlockOfUlLi = false;
+          if (isInsideUl && !seenUlLi.has(parentLi)) {
+            seenUlLi.add(parentLi);
+            isFirstBlockOfUlLi = true;
+          }
+
+          const htmlParts = el.innerHTML.split(/<br\s*\/?>/i);
+          htmlParts.forEach((part, partIdx) => {
+            const temp = document.createElement("div");
+            temp.innerHTML = part.replace(/\t/g, "    ").replace(/&nbsp;/gi, " ");
+            const text = temp.textContent.replace(/\u00a0/g, " ").trimEnd();
+            if (text.trim()) {
+              blocks.push({
+                text,
+                isUlBullet: isFirstBlockOfUlLi && partIdx === 0
+              });
+            }
+          });
+        });
+
+        let currentPart = 1;
+        let currentQ = null;
+        let inStem = false;
+
+        for (let i = 0; i < blocks.length; i++) {
+          const rawText = blocks[i].text;
+          const trimmed = rawText.trim();
+          const isUlBullet = blocks[i].isUlBullet;
+
+          if (/^(?:(?:[IVX]+|\d+|[A-Z])[.:)\-\s]+)?(?:bảng\s+đáp\s+án|hướng\s+dẫn\s+chấm)\b/i.test(trimmed)) {
+            currentPart = 0;
+            currentQ = null;
+            inStem = false;
+            continue;
+          }
+
+          if (/^(?:mục\s+|phần\s+|part\s*)(?:iii|3)\b/i.test(trimmed) && !/bảng\s+đáp\s+án/i.test(trimmed)) {
+            currentPart = 3;
+            currentQ = null;
+            inStem = false;
+            continue;
+          } else if (/^(?:mục\s+|phần\s+|part\s*)(?:ii|2)\b/i.test(trimmed)) {
+            currentPart = 2;
+            currentQ = null;
+            inStem = false;
+            continue;
+          } else if (/^(?:mục\s+|phần\s+|part\s*)(?:i|1)\b/i.test(trimmed)) {
+            currentPart = 1;
+            currentQ = null;
+            inStem = false;
+            continue;
+          }
+
+          if (currentPart !== 2) continue;
+
+          if (
+            /^(?:A\.\s*Phần\s+chung|B\.\s*Phần\s+riêng|B[12]\.\s*(?:Khoa\s+học\s+máy\s+tính|Tin\s+học\s+ứng\s+dụng)|Thí\s+sinh\s+chỉ\s+được\s+phép\s+chọn)/i.test(
+              trimmed
+            )
+          ) {
+            continue;
+          }
+
+          const qMatch = trimmed.match(/^(?:câu|bài)\s*(\d+)(?:[\s.:\-)].*)?$/i);
+          if (qMatch) {
+            currentQ = {
+              docQuestionNum: parseInt(qMatch[1], 10),
+              lines: [trimmed],
+              bulletCount: 0
+            };
+            stems.push(currentQ);
+            inStem = true;
+            continue;
+          }
+
+          if (currentQ && inStem) {
+            // Stop collecting stem once Part II sub-question a), b), c), d) begins
+            if (/^[a-d][.:)\/]\s*/.test(trimmed)) {
+              inStem = false;
+              continue;
+            }
+
+            // Detect native <ul><li> bullets or manually typed bullet characters (•, ◦, ▪, ●, Wingdings \uf0b7)
+            const manualBulletMatch = trimmed.match(/^(?:[•◦▪●\uf0b7]\s*|[-–]\s+)(.*)$/);
+            if (isUlBullet) {
+              const cleanedBulletBody = trimmed.replace(/^(?:[•◦▪●\uf0b7]\s*|[-–]\s+)/, "").trim();
+              if (cleanedBulletBody) {
+                currentQ.lines.push(`• ${cleanedBulletBody}`);
+                currentQ.bulletCount++;
+              }
+            } else if (manualBulletMatch && manualBulletMatch[1].trim()) {
+              currentQ.lines.push(`• ${manualBulletMatch[1].trim()}`);
+              currentQ.bulletCount++;
+            } else {
+              currentQ.lines.push(rawText);
+            }
+          }
+        }
+
+        return stems.map((item) => {
+          const fullStem = item.lines.join("\n").trim();
+          const withoutPrefix = fullStem.replace(/^(?:câu|bài)\s*\d+[\s.:\-]+/i, "").trim();
+          const openingSnippet = withoutPrefix
+            .replace(/\s+/g, " ")
+            .slice(0, 36)
+            .toLowerCase();
+          return {
+            docQuestionNum: item.docQuestionNum,
+            stem: fullStem,
+            withoutPrefix,
+            bulletCount: item.bulletCount,
+            openingSnippet
+          };
+        });
+      }
+
+      function reconcilePart2StemsFromDoc(examData, processedHtml) {
+        if (!examData || !Array.isArray(examData.part2) || examData.part2.length === 0) {
+          return examData;
+        }
+        const docStems = extractPart2StemsFromHtml(processedHtml);
+        if (docStems.length === 0) return examData;
+
+        const usedDocIndices = new Set();
+
+        examData.part2.forEach((q, idx) => {
+          if (!q || typeof q.question !== "string") return;
+          const aiRaw = q.question.trim();
+          const aiClean = aiRaw.replace(/^(?:câu|bài)\s*\d+[\s.:\-]+/i, "").trim();
+          const aiOpening = aiClean.replace(/\s+/g, " ").slice(0, 36).toLowerCase();
+          const numMatch = aiRaw.match(/^(?:câu|bài)\s*(\d+)/i);
+          const qNum = numMatch ? parseInt(numMatch[1], 10) : q.id || idx + 1;
+
+          let matchedIdx = -1;
+          // 1. Exact sequential match when Part II question count matches Word document
+          if (docStems.length === examData.part2.length && docStems[idx]) {
+            matchedIdx = idx;
+          } else {
+            // 2. Match by opening snippet overlap
+            for (let dIdx = 0; dIdx < docStems.length; dIdx++) {
+              if (usedDocIndices.has(dIdx)) continue;
+              const ds = docStems[dIdx];
+              const cmpLen = Math.min(20, aiOpening.length, ds.openingSnippet.length);
+              if (cmpLen >= 10 && aiOpening.slice(0, cmpLen) === ds.openingSnippet.slice(0, cmpLen)) {
+                matchedIdx = dIdx;
+                break;
+              }
+            }
+            // 3. Fallback match by document question number
+            if (matchedIdx === -1) {
+              matchedIdx = docStems.findIndex(
+                (ds, dIdx) => !usedDocIndices.has(dIdx) && ds.docQuestionNum === qNum
+              );
+            }
+          }
+
+          if (matchedIdx === -1) return;
+          usedDocIndices.add(matchedIdx);
+
+          const docItem = docStems[matchedIdx];
+          if (!docItem || !docItem.withoutPrefix) return;
+
+          const aiHasEllipsis = /(?:\.\.\.|…)/.test(aiClean) && !/(?:\.\.\.|…)/.test(docItem.withoutPrefix);
+          const aiBulletCount = (aiClean.match(/(?:^|\n)\s*[•◦▪●]\s+/g) || []).length;
+          const missingBullets = docItem.bulletCount > 0 && aiBulletCount < docItem.bulletCount;
+          const aiNonWsLen = aiClean.replace(/\s+/g, "").length;
+          const docNonWsLen = docItem.withoutPrefix.replace(/\s+/g, "").length;
+          const aiTruncated = docNonWsLen > 0 && aiNonWsLen < docNonWsLen * 0.9;
+
+          if (aiHasEllipsis || missingBullets || aiTruncated) {
+            let restoredStem = docItem.stem;
+            // Safety: preserve any [[TABLE_k]] or [[IMG_k]] token present in AI output if missing from extracted stem
+            const aiTokens = aiRaw.match(/\[\[(?:TABLE|IMG)_\d+\]\]/g) || [];
+            aiTokens.forEach((tok) => {
+              if (!restoredStem.includes(tok)) {
+                restoredStem += `\n${tok}`;
+              }
+            });
+            q.question = restoredStem;
+          }
+        });
+
+        return examData;
+      }
+
       async function parseExamWithGemini(html, examType) {
         const { htmlWithImageTokens, extractedImages } = await preprocessImagesInHtml(html);
         const { cleanHtml, answerKey } = extractAnswerKeyAndStripFromHtml(htmlWithImageTokens);
@@ -2960,6 +3733,7 @@ YÊU CẦU CỰC KỲ QUAN TRỌNG:
    - Đối với Phần II: CHỈ căn cứ vào gạch chân (<u>) trên chữ cái đầu ý (<u>a)</u>, <u>d)</u>) hoặc câu trả lời để xác định true; mọi ý không gạch chân (kể cả có <strong>b)</strong>) đều là false.
 3. Nếu không thấy đáp án được đánh dấu, hãy sử dụng kiến thức chuyên môn để giải và đưa ra đáp án chính xác nhất.
 4. Đối với Phần II: Đảm bảo trích xuất đầy đủ tất cả các ý nhỏ (a, b, c, d) cho mỗi câu hỏi lớn. PHẢI trích xuất đủ các câu của Phần II theo đúng thứ tự xuất hiện (ví dụ: Câu 1, Câu 2, Câu 3... hoặc 1..7).
+   - QUY TẮC ĐỀ DẪN PHẦN II (CỰC KỲ QUAN TRỌNG): PHẢI trích xuất NGUYÊN VĂN 100% toàn bộ phần đề dẫn (trường "question") của mỗi câu hỏi Phần II từ đầu câu cho đến ngay trước ý a). TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt, KHÔNG ĐƯỢC cắt bỏ dữ kiện, và KHÔNG BAO GIỜ thay thế các đoạn liệt kê hay danh sách gạch đầu dòng (<ul>/<li>) bằng dấu ba chấm ("..." hoặc "…"). Nếu đề dẫn có các ý liệt kê (<ul><li>...</li></ul> hoặc gạch đầu dòng), BẮT BUỘC giữ đầy đủ từng ý trên một dòng riêng bắt đầu bằng ký tự "• " (ngăn cách bằng \n).
    - QUAN TRỌNG VỀ ĐOẠN CODE/CÂU LỆNH SQL TRONG PHẦN II: Nếu sau một ý nhỏ (a, b, c, d) có chứa đoạn code (câu lệnh SQL như CREATE TABLE, ALTER TABLE, DELETE FROM, SELECT, UPDATE..., hoặc code Python, C++, HTML...) hoặc các câu văn tiếp theo thuộc về ý đó, bạn BẮT BUỘC phải trích xuất TOÀN BỘ đoạn code/câu lệnh và văn bản đó vào trường 'text' của ý nhỏ tương ứng. TUYỆT ĐỐI KHÔNG ĐƯỢC CẮT BỎ, KHÔNG ĐƯỢC CHỈ LẤY DÒNG TIÊU ĐỀ DẪN!
 5. Giữ nguyên định dạng bảng, hình ảnh, văn bản quan trọng, công thức, thẻ HTML hoặc mã nguồn (code) trong nội dung câu hỏi:
    - QUY TẮC BẢNG: Nếu trong nội dung câu hỏi có ký hiệu đánh dấu bảng dạng [[TABLE_0]], [[TABLE_1]]..., bạn BẮT BUỘC phải giữ nguyên chính xác ký hiệu [[TABLE_0]], [[TABLE_1]]... tại đúng vị trí xuất hiện trong trường "question" (ví dụ: "Câu 25. Chọn một trong hai ngôn ngữ...\n[[TABLE_0]]\nKết quả in ra là:"). TUYỆT ĐỐI KHÔNG xóa ký hiệu [[TABLE_...]] và KHÔNG tự ý gộp nội dung bảng thành văn bản phẳng.
@@ -3005,6 +3779,7 @@ ${processedHtml}${tableRefNotes}`;
           parsedData.part3.forEach((q, idx) => { q.id = idx + 1; });
 
           applyDeterministicAnswersFromDoc(parsedData, cleanHtml, answerKey);
+          reconcilePart2StemsFromDoc(parsedData, processedHtml);
           return restoreTablesInExamData(parsedData, extractedTables, extractedImages);
         } catch (error) {
           console.error("Gemini Error:", error);
@@ -3012,6 +3787,7 @@ ${processedHtml}${tableRefNotes}`;
           // Fallback to manual parser if Gemini fails
           const fallbackData = parseExamHTML(processedHtml);
           applyDeterministicAnswersFromDoc(fallbackData, cleanHtml, answerKey);
+          reconcilePart2StemsFromDoc(fallbackData, processedHtml);
           return restoreTablesInExamData(fallbackData, extractedTables, extractedImages);
         }
       }
@@ -3019,18 +3795,19 @@ ${processedHtml}${tableRefNotes}`;
       window.handleFileUpload = handleFileUpload;
 
       async function saveExamToFirestore(examData, fileName, examType) {
-        if (!state.isAdmin) {
+        if (!state.isAdmin && !state.isTeacher) {
           showAlert("Bạn không có quyền tải lên đề thi.");
           return;
         }
         
         try {
+          const safeTitle = (fileName.replace(/\.[^/.]+$/, "").trim() || "Đề thi").slice(0, 200);
           const docRef = await addDoc(collection(db, "exams"), {
-            title: fileName.replace(/\.[^/.]+$/, ""), // Remove extension
+            title: safeTitle,
             data: JSON.stringify(examData),
             adminId: state.user.uid,
             createdAt: new Date().toISOString(),
-            examType: examType
+            examType: String(examType || "3")
           });
           
           showAlert(`Đã tải lên và xử lý file: ${fileName}\n\nĐề thi đã được lưu thành công! ID đề thi: ${docRef.id}`, () => {
@@ -3053,6 +3830,7 @@ ${processedHtml}${tableRefNotes}`;
         };
 
         let blocks = [];
+        const seenUlLiFallback = new WeakSet();
         const elements = doc.body.querySelectorAll(
           "p, h1, h2, h3, h4, h5, h6, li, td",
         );
@@ -3076,8 +3854,16 @@ ${processedHtml}${tableRefNotes}`;
           );
           if (hasBlockChild) return;
 
+          const parentLi = el.tagName === "LI" ? el : el.closest("li");
+          const isInsideUl = Boolean(parentLi && parentLi.parentElement && parentLi.parentElement.tagName === "UL");
+          let isFirstBlockOfUlLi = false;
+          if (isInsideUl && !seenUlLiFallback.has(parentLi)) {
+            seenUlLiFallback.add(parentLi);
+            isFirstBlockOfUlLi = true;
+          }
+
           const htmlParts = el.innerHTML.split(/<br\s*\/?>/i);
-          htmlParts.forEach((part) => {
+          htmlParts.forEach((part, partIdx) => {
             const temp = document.createElement("div");
             // Replace tabs with 4 spaces to preserve indentation
             temp.innerHTML = part.replace(/\t/g, '    ');
@@ -3085,7 +3871,7 @@ ${processedHtml}${tableRefNotes}`;
             let text = temp.textContent.trimEnd();
             
             if (text.trim()) {
-              blocks.push({ text: text, element: temp });
+              blocks.push({ text: text, element: temp, isUlBullet: isFirstBlockOfUlLi && partIdx === 0 });
             }
           });
         });
@@ -3272,7 +4058,13 @@ ${processedHtml}${tableRefNotes}`;
                   answer: isTrue,
                 });
               } else if (currentQuestion.subQuestions.length === 0) {
-                currentQuestion.question += "\n" + text;
+                const isUlBullet = Boolean(blocks[i].isUlBullet);
+                if (isUlBullet) {
+                  const cleanedBullet = text.trim().replace(/^(?:[•◦▪●\uf0b7]\s*|[-–]\s+)/, "").trim();
+                  currentQuestion.question += "\n• " + cleanedBullet;
+                } else {
+                  currentQuestion.question += "\n" + text;
+                }
               } else {
                 const lastSub = currentQuestion.subQuestions[currentQuestion.subQuestions.length - 1];
                 if (lastSub) {
@@ -3332,34 +4124,34 @@ ${processedHtml}${tableRefNotes}`;
         return newExamData;
       }
 
-      function downloadDocx() {
+      function downloadXlsx() {
         const results = state.allResults || [];
         if (results.length === 0) {
           showAlert("Chưa có dữ liệu để tải xuống.");
           return;
         }
 
-        let tableHtml = `
-                <table border="1" style="border-collapse: collapse; width: 100%; font-family: Arial, sans-serif;">
-                    <thead>
-                        <tr style="background-color: #f2f2f2;">
-                            <th>STT</th>
-                            <th>Họ và tên</th>
-                            <th>Lớp</th>
-                            <th>Điểm số</th>
-                            <th>Phần I</th>
-                            <th>Phần II</th>
-                            <th>Phần III</th>
-                            <th>Thời gian nộp</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-            `;
+        const headers = [
+          "STT",
+          "Họ và tên",
+          "Lớp",
+          "Điểm số",
+          "Phần I",
+          "Phần II",
+          "Phần III",
+          "Thời gian nộp",
+        ];
+
+        const rows = [
+          ["BẢNG ĐIỂM HỌC SINH"],
+          [],
+          headers,
+        ];
 
         results.forEach((res, idx) => {
           const examType = res.examType || "2";
           let p1Total, p2Total, p3Total;
-          
+
           if (examType === "3") {
             p1Total = 30;
             p2Total = 20;
@@ -3367,48 +4159,65 @@ ${processedHtml}${tableRefNotes}`;
           } else {
             p1Total = examType === "1" ? 24 : 18;
             p2Total = 16;
-            p3Total = res.correctP3 !== undefined && res.correctP3 > 0 ? res.correctP3 : (examType === "1" ? 0 : 6);
+            p3Total =
+              res.correctP3 !== undefined && res.correctP3 > 0
+                ? res.correctP3
+                : examType === "1"
+                ? 0
+                : 6;
           }
-          
-          const p3Display = p3Total === 0 ? "-" : `${res.correctP3 || 0}/${p3Total}`;
 
-          tableHtml += `
-                    <tr>
-                        <td style="text-align: center;">${idx + 1}</td>
-                        <td>${res.name}</td>
-                        <td style="text-align: center;">${res.className}</td>
-                        <td style="text-align: center; font-weight: bold;">${res.score}</td>
-                        <td style="text-align: center;">${res.correctP1}/${p1Total}</td>
-                        <td style="text-align: center;">${res.correctP2}/${p2Total}</td>
-                        <td style="text-align: center;">${p3Display}</td>
-                        <td style="text-align: center;">${new Date(res.date).toLocaleString('vi-VN')}</td>
-                    </tr>
-                `;
+          const p3Display = p3Total === 0 ? "-" : `${res.correctP3 || 0}/${p3Total}`;
+          const numericScore =
+            typeof res.score === "number"
+              ? res.score
+              : Number.isFinite(parseFloat(res.score))
+              ? parseFloat(res.score)
+              : 0;
+          const submittedAt = res.date ? new Date(res.date).toLocaleString("vi-VN") : "";
+
+          rows.push([
+            idx + 1,
+            res.name || "",
+            res.className || "",
+            numericScore,
+            `${res.correctP1 ?? 0}/${p1Total}`,
+            `${res.correctP2 ?? 0}/${p2Total}`,
+            p3Display,
+            submittedAt,
+          ]);
         });
 
-        tableHtml += `
-                    </tbody>
-                </table>
-            `;
+        const ws = XLSX.utils.aoa_to_sheet(rows);
+        ws["!merges"] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: headers.length - 1 } }];
 
-        const header =
-          "<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'><head><meta charset='utf-8'><title>Danh sách điểm thi</title></head><body>";
-        const footer = "</body></html>";
-        const sourceHTML =
-          header +
-          "<h2 style='text-align: center; font-family: Arial, sans-serif;'>BẢNG ĐIỂM HỌC SINH</h2>" +
-          tableHtml +
-          footer;
+        // Auto-size columns so Vietnamese names and timestamps fit cleanly
+        const minWidths = [6, 26, 12, 12, 12, 12, 12, 24];
+        ws["!cols"] = headers.map((_, colIdx) => {
+          let maxLen = minWidths[colIdx] || 12;
+          for (let r = 2; r < rows.length; r++) {
+            const val = rows[r][colIdx];
+            const len = val !== undefined && val !== null ? String(val).length + 3 : 0;
+            if (len > maxLen) maxLen = len;
+          }
+          return { wch: Math.min(maxLen, 45) };
+        });
 
-        const source =
-          "data:application/vnd.ms-word;charset=utf-8," +
-          encodeURIComponent(sourceHTML);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, "Bảng điểm");
+
+        const wbout = XLSX.write(wb, { bookType: "xlsx", type: "array" });
+        const blob = new Blob([wbout], {
+          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        });
+        const url = URL.createObjectURL(blob);
         const fileDownload = document.createElement("a");
         document.body.appendChild(fileDownload);
-        fileDownload.href = source;
-        fileDownload.download = "Bang_Diem_Hoc_Sinh.doc";
+        fileDownload.href = url;
+        fileDownload.download = "Bang_Diem_Hoc_Sinh.xlsx";
         fileDownload.click();
         document.body.removeChild(fileDownload);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
 
       function renderLogin() {
@@ -3603,7 +4412,7 @@ ${processedHtml}${tableRefNotes}`;
                     <div class="sticky top-0 bg-white shadow-sm z-50 border-b border-gray-200">
                         <div class="max-w-5xl mx-auto px-4 py-3 flex justify-between items-center">
                             <div class="flex items-center">
-                                ${state.isAdmin ? `<button onclick="if(state.timerInterval) clearInterval(state.timerInterval); setScreen('admin_dashboard')" class="mr-3 px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs sm:text-sm font-medium transition flex items-center"><svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>Quay lại Admin</button>` : ""}
+                                ${(state.isAdmin || state.isTeacher) ? `<button onclick="exitExamToAdmin()" class="mr-3 px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs sm:text-sm font-medium transition flex items-center"><svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>${state.isAdmin ? "Quay lại Admin" : "Quay lại Giáo viên"}</button>` : ""}
                                 <div class="bg-blue-100 p-2 rounded-lg mr-3 hidden sm:block">
                                     <svg class="w-6 h-6 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path></svg>
                                 </div>
@@ -3958,30 +4767,33 @@ ${processedHtml}${tableRefNotes}`;
         state.results = { correctP1, correctP2, correctP3, wrongAnswers };
 
         // Save to Firestore
-        const resultData = {
-          examId: state.examId,
-          name: state.student.name,
-          className: state.student.className,
-          score: parseFloat(score.toFixed(2)),
-          correctP1,
-          correctP2,
-          correctP3,
-          date: new Date().toISOString(),
-          answers: state.answers,
-          examType: state.examData.examType || "2"
-        };
-        
-        try {
-          window.addDoc(window.collection(window.db, "results"), resultData)
-            .then(() => {
-              console.log("Result saved successfully");
-            })
-            .catch((error) => {
-              console.error("Error saving result:", error);
-              showAlert("Có lỗi xảy ra khi lưu kết quả. Vui lòng báo cho giáo viên.");
-            });
-        } catch (error) {
-          console.error("Error saving result:", error);
+        if (state.examId && state.examOwnerId) {
+          const resultData = {
+            examId: String(state.examId),
+            examOwnerId: String(state.examOwnerId),
+            name: String(state.student.name || "Học sinh").trim().slice(0, 100) || "Học sinh",
+            className: String(state.student.className || "Khác").trim().slice(0, 50) || "Khác",
+            score: parseFloat(score.toFixed(2)),
+            correctP1,
+            correctP2,
+            correctP3,
+            date: new Date().toISOString(),
+            answers: state.answers,
+            examType: String(state.examData.examType || "2")
+          };
+
+          try {
+            window.addDoc(window.collection(window.db, "results"), resultData)
+              .then(() => {
+                console.log("Result saved successfully");
+              })
+              .catch((error) => {
+                console.error("Error saving result:", error);
+                showAlert("Có lỗi xảy ra khi lưu kết quả. Vui lòng báo cho giáo viên.");
+              });
+          } catch (error) {
+            console.error("Error saving result:", error);
+          }
         }
 
         state.screen = "result";
@@ -4099,7 +4911,8 @@ ${processedHtml}${tableRefNotes}`;
       }
 
       window.fetchAdminExams = fetchAdminExams;
-      window.downloadDocx = downloadDocx;
+      window.downloadXlsx = downloadXlsx;
+      window.downloadDocx = downloadXlsx;
       window.startExam = startExam;
       window.saveAnswer = saveAnswer;
       window.confirmSubmit = confirmSubmit;
@@ -4127,7 +4940,9 @@ ${processedHtml}${tableRefNotes}`;
             const docRef = window.doc(window.db, "exams", examId);
             const docSnap = await window.getDoc(docRef);
             if (docSnap.exists()) {
-              state.examData = ensureExamContentIntegrity(JSON.parse(docSnap.data().data));
+              const examDocData = docSnap.data();
+              state.examOwnerId = examDocData.adminId || "";
+              state.examData = ensureExamContentIntegrity(JSON.parse(examDocData.data));
               setScreen('login');
             } else {
               showAlert("Không tìm thấy bài thi!");

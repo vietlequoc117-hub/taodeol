@@ -227,7 +227,10 @@ async function startServer() {
                   type: Type.OBJECT,
                   properties: {
                     id: { type: Type.NUMBER },
-                    question: { type: Type.STRING },
+                    question: {
+                      type: Type.STRING,
+                      description: 'Full verbatim question stem from the document before sub-question a). Preserve every paragraph, every bullet item (each on a new line prefixed with "• "), and every [[TABLE_k]]/[[IMG_k]] token. NEVER summarize, omit, or replace content with "...".',
+                    },
                     explanation: { type: Type.STRING, description: 'Detailed explanation if present for the overall question' },
                     subQuestions: {
                       type: Type.ARRAY,

@@ -2,83 +2,190 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
     // ===============================================================
     // Helper Functions
     // ===============================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isAuthenticated() {
       return request.auth != null;
     }
 
+    function isVerifiedUser() {
+      return isAuthenticated() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+             id.size() >= 1 &&
+             id.size() <= 128 &&
+             id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(id) {
+      return id is string &&
+             id.size() >= 5 &&
+             id.size() <= 128 &&
+             id.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
     function isAdmin() {
-      return isAuthenticated() && (
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin') ||
-        (request.auth.token.email == "vietlequoc117@gmail.com" && request.auth.token.email_verified == true)
+      return isVerifiedUser() && (
+        request.auth.token.email == "vietlequoc117@gmail.com" ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
       );
+    }
+
+    function isTeacher() {
+      return isAuthenticated() &&
+             request.auth.token.email is string &&
+             exists(/databases/$(database)/documents/teachers/$(request.auth.token.email.lower())) &&
+             (
+               get(/databases/$(database)/documents/teachers/$(request.auth.token.email.lower())).data.uid == request.auth.uid ||
+               (request.auth.token.email_verified == true &&
+                get(/databases/$(database)/documents/teachers/$(request.auth.token.email.lower())).data.uid == '')
+             );
     }
 
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
-    function hasOnlyAllowedFields(fields) {
-      return request.resource.data.keys().hasOnly(fields);
-    }
-
     // ===============================================================
     // Domain Validators
     // ===============================================================
     function isValidUser(data) {
-      return hasOnlyAllowedFields(['role', 'email', 'name']) &&
-             data.role in ['admin', 'student'] &&
-             data.email is string &&
-             data.name is string;
+      return data.keys().hasAll(['role', 'email', 'name']) &&
+             data.keys().hasOnly(['role', 'email', 'name']) &&
+             data.role in ['admin', 'teacher', 'student'] &&
+             data.email is string && data.email.size() >= 5 && data.email.size() <= 128 &&
+             data.name is string && data.name.size() <= 120;
+    }
+
+    function isValidTeacher(data, teacherEmail) {
+      return data.keys().hasAll(['email', 'name', 'uid', 'addedBy', 'createdAt']) &&
+             data.keys().hasOnly(['email', 'name', 'uid', 'addedBy', 'createdAt']) &&
+             data.email is string && data.email.size() >= 5 && data.email.size() <= 128 &&
+             data.email == teacherEmail &&
+             data.name is string && data.name.size() <= 120 &&
+             data.uid is string && data.uid.size() <= 128 &&
+             data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 128 &&
+             data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64;
     }
 
     function isValidExam(data) {
-      return hasOnlyAllowedFields(['adminId', 'createdAt', 'data', 'title', 'examType']) &&
-             data.adminId is string &&
-             data.createdAt is string &&
-             data.data is string && data.data.size() < 1000000 && // Max 1MB
-             data.title is string && data.title.size() < 200 &&
-             data.examType is string;
+      return data.keys().hasAll(['adminId', 'createdAt', 'data', 'title', 'examType']) &&
+             data.keys().hasOnly(['adminId', 'createdAt', 'data', 'title', 'examType']) &&
+             data.adminId is string && data.adminId.size() >= 1 && data.adminId.size() <= 128 &&
+             data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64 &&
+             data.data is string && data.data.size() >= 2 && data.data.size() < 1000000 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.examType is string && data.examType in ['1', '2', '3'];
     }
 
     function isValidResult(data) {
-      return hasOnlyAllowedFields(['examId', 'name', 'className', 'score', 'correctP1', 'correctP2', 'correctP3', 'date', 'answers', 'examType']) &&
-             data.examId is string &&
-             data.name is string && data.name.size() < 100 &&
-             data.className is string && data.className.size() < 50 &&
-             data.score is number && data.score >= 0 &&
-             data.correctP1 is number && data.correctP1 >= 0 &&
-             data.correctP2 is number && data.correctP2 >= 0 &&
-             data.correctP3 is number && data.correctP3 >= 0 &&
-             data.date is string &&
+      return data.keys().hasAll(['examId', 'examOwnerId', 'name', 'className', 'score', 'correctP1', 'correctP2', 'correctP3', 'date', 'answers', 'examType']) &&
+             data.keys().hasOnly(['examId', 'examOwnerId', 'name', 'className', 'score', 'correctP1', 'correctP2', 'correctP3', 'date', 'answers', 'examType']) &&
+             isValidId(data.examId) &&
+             data.examOwnerId is string && data.examOwnerId.size() >= 1 && data.examOwnerId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             data.className is string && data.className.size() >= 1 && data.className.size() <= 50 &&
+             data.score is number && data.score >= 0 && data.score <= 100 &&
+             data.correctP1 is number && data.correctP1 >= 0 && data.correctP1 <= 200 &&
+             data.correctP2 is number && data.correctP2 >= 0 && data.correctP2 <= 200 &&
+             data.correctP3 is number && data.correctP3 >= 0 && data.correctP3 <= 200 &&
+             data.date is string && data.date.size() >= 10 && data.date.size() <= 64 &&
              data.answers is map &&
-             data.examType is string;
+             data.examType is string && data.examType in ['1', '2', '3'];
     }
 
     // ===============================================================
-    // Rules
+    // Collection Rules
     // ===============================================================
     match /users/{userId} {
-      allow read: if isOwner(userId) || isAdmin();
-      allow create: if isOwner(userId) && isValidUser(request.resource.data) && (request.resource.data.role == 'student' || isAdmin());
-      allow update: if isOwner(userId) && isValidUser(request.resource.data) && (request.resource.data.role == resource.data.role || isAdmin());
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       isVerifiedUser() &&
+                       isValidUser(incoming()) &&
+                       (incoming().role == 'student' || isAdmin());
+      allow update: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       isVerifiedUser() &&
+                       isValidUser(incoming()) &&
+                       (isAdmin() ||
+                        (incoming().role == existing().role &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email'])));
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /teachers/{teacherEmail} {
+      allow get: if isValidEmailId(teacherEmail) && (
+        isAdmin() ||
+        (isAuthenticated() &&
+         request.auth.token.email is string &&
+         teacherEmail == request.auth.token.email.lower() &&
+         (resource == null ||
+          existing().uid == request.auth.uid ||
+          (request.auth.token.email_verified == true && existing().uid == '')))
+      );
+      allow list: if isAdmin();
+      allow create: if isValidEmailId(teacherEmail) &&
+                       isAdmin() &&
+                       isValidTeacher(incoming(), teacherEmail) &&
+                       incoming().addedBy == request.auth.uid;
+      allow update: if isValidEmailId(teacherEmail) &&
+                       isAdmin() &&
+                       isValidTeacher(incoming(), teacherEmail) &&
+                       incoming().email == existing().email &&
+                       incoming().addedBy == existing().addedBy &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['name', 'uid']);
+      allow delete: if isValidEmailId(teacherEmail) && isAdmin();
     }
 
     match /exams/{examId} {
-      allow read: if true; // Allow anyone to read exams for taking them
-      allow create: if isAdmin() && isValidExam(request.resource.data) && request.resource.data.adminId == request.auth.uid;
-      allow update: if isAdmin() && isValidExam(request.resource.data) && request.resource.data.adminId == resource.data.adminId;
-      allow delete: if isAdmin();
+      // Students open a specific exam by ID to take it; collection listing is strictly scoped by owner
+      allow get: if isValidId(examId);
+      allow list: if isAdmin() || (isTeacher() && resource.data.adminId == request.auth.uid);
+      allow create: if isValidId(examId) &&
+                       isValidExam(incoming()) &&
+                       (isAdmin() || isTeacher()) &&
+                       incoming().adminId == request.auth.uid;
+      allow update: if isValidId(examId) &&
+                       isValidExam(incoming()) &&
+                       (isAdmin() || (isTeacher() && existing().adminId == request.auth.uid)) &&
+                       incoming().adminId == existing().adminId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'data', 'examType']);
+      allow delete: if isValidId(examId) &&
+                       (isAdmin() || (isTeacher() && existing().adminId == request.auth.uid));
     }
 
     match /results/{resultId} {
-      allow read: if isAdmin();
-      allow create: if isValidResult(request.resource.data);
+      allow get: if isValidId(resultId) &&
+                    (isAdmin() || (isTeacher() && resource.data.examOwnerId == request.auth.uid));
+      allow list: if isAdmin() || (isTeacher() && resource.data.examOwnerId == request.auth.uid);
+      allow create: if isValidId(resultId) &&
+                       isValidResult(incoming()) &&
+                       exists(/databases/$(database)/documents/exams/$(incoming().examId)) &&
+                       incoming().examOwnerId == get(/databases/$(database)/documents/exams/$(incoming().examId)).data.adminId;
       allow update: if false; // Results are immutable
-      allow delete: if isAdmin();
+      allow delete: if isValidId(resultId) &&
+                       (isAdmin() || (isTeacher() && resource.data.examOwnerId == request.auth.uid));
     }
   }
 }
