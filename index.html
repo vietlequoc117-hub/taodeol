@@ -204,12 +204,13 @@
           .join("\n");
       }
 
-      function formatCodeInText(text) {
+      function formatCodeInText(text, options = {}) {
         if (!text || typeof text !== "string") return "";
         if (text.includes("<div class=\"code-box\"") || text.includes("[[TABLE]]")) {
           return renderTextWithImages(text, false);
         }
 
+        const isOption = Boolean(options && options.isOption);
         const expandedText = expandCollapsedHtmlCode(text);
         const lines = expandedText.split(/\r?\n/);
         // Single-line text (e.g. an option like '<input type="radio" ...>Có') renders inline
@@ -221,8 +222,11 @@
         if (!hasCode) return renderTextWithImages(expandedText, false);
 
         const containerTags = new Set([
-          "table", "thead", "tbody", "tfoot", "tr", "ul", "ol", "select",
-          "form", "div", "video", "audio", "iframe", "style", "script", "head", "body", "html"
+          "table", "thead", "tbody", "tfoot", "tr", "ul", "ol", "select", "optgroup",
+          "form", "fieldset", "label", "legend", "button", "textarea",
+          "div", "section", "article", "header", "footer", "nav", "main", "aside",
+          "figure", "figcaption", "details", "summary", "dl",
+          "video", "audio", "iframe", "style", "script", "head", "body", "html"
         ]);
         let openContainerStack = [];
 
@@ -274,7 +278,11 @@
           if (block.isCode) {
             const isHtmlOrCss = block.lines.some((l) => /^\s*<\/?[a-zA-Z!]/.test(l) || /^\s*[a-zA-Z0-9_.\-#]+\s*\{/.test(l));
             const codeStr = isHtmlOrCss ? indentHtmlCssBlock(block.lines) : block.lines.join("\n");
-            out += `<div class="my-2.5 p-3 bg-gray-50 border border-gray-300 rounded-lg font-mono text-xs sm:text-sm text-gray-900 whitespace-pre overflow-x-auto leading-relaxed shadow-xs" style="font-family: 'Courier New', Courier, monospace;">${escapeHtml(codeStr)}</div>`;
+            if (isOption) {
+              out += `<div class="my-0.5 p-2.5 bg-gray-50 border border-gray-200 rounded-lg font-mono text-xs sm:text-[13px] text-gray-900 whitespace-pre-wrap break-words leading-relaxed" style="font-family: 'Courier New', Courier, monospace;">${escapeHtml(codeStr)}</div>`;
+            } else {
+              out += `<div class="my-2.5 p-3 bg-gray-50 border border-gray-300 rounded-lg font-mono text-xs sm:text-sm text-gray-900 whitespace-pre overflow-x-auto leading-relaxed shadow-xs" style="font-family: 'Courier New', Courier, monospace;">${escapeHtml(codeStr)}</div>`;
+            }
           } else {
             const txt = block.lines.join("\n");
             out += renderTextWithImages(txt, false);
@@ -645,7 +653,172 @@
         return rows;
       }
 
+      function isOptionCellHighlighted(cellEl, labelCellEl = null) {
+        const targetForMarker = labelCellEl || cellEl;
+        if (!targetForMarker) return false;
+
+        // Check if the option marker (first non-whitespace chars like "D." or "D") is underlined/red/marked
+        const checkEl = (el, checkPrefixOnly) => {
+          if (!el) return false;
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+          let nonWsOffset = 0;
+          let totalNonWs = 0;
+          let highlightedNonWs = 0;
+          let markerHighlighted = false;
+          let node;
+          while ((node = walker.nextNode())) {
+            const raw = node.nodeValue || "";
+            const nonWs = raw.replace(/\s+/g, "");
+            if (!nonWs) continue;
+            let highlighted = false;
+            let cur = node.parentNode;
+            while (cur && cur !== el) {
+              if (hasHighlightAnswerStyle(cur)) {
+                highlighted = true;
+                break;
+              }
+              cur = cur.parentNode;
+            }
+            if (nonWsOffset < 2 && highlighted) {
+              markerHighlighted = true;
+            }
+            nonWsOffset += nonWs.length;
+            totalNonWs += nonWs.length;
+            if (highlighted) highlightedNonWs += nonWs.length;
+          }
+          if (markerHighlighted) return true;
+          if (!checkPrefixOnly && totalNonWs > 0 && highlightedNonWs / totalNonWs >= 0.45) return true;
+          return false;
+        };
+
+        if (labelCellEl) {
+          return checkEl(labelCellEl, false) || checkEl(cellEl, false);
+        }
+        return checkEl(cellEl, false);
+      }
+
+      function formatOptionWithLetter(letter, body) {
+        const cleanBody = String(body || "").replace(/^\r?\n+/, "").trimEnd();
+        if (!cleanBody.trim()) return `${letter}.`;
+        if (cleanBody.includes("\n")) {
+          return `${letter}.\n${cleanBody}`;
+        }
+        return `${letter}. ${cleanBody.trim()}`;
+      }
+
+      function extractOptionsFromOptionsTable(tableEl) {
+        if (!tableEl) return null;
+        const trList = Array.from(tableEl.querySelectorAll("tr"));
+        if (trList.length === 0) return null;
+
+        const rowCells = [];
+        const flatNonEmpty = [];
+        let questionHeaderCount = 0;
+
+        trList.forEach((tr) => {
+          const cells = Array.from(tr.querySelectorAll("td, th")).map((el) => ({
+            el,
+            text: extractCellTextFromDom(el)
+          }));
+          const nonEmpty = cells.filter((c) => c.text.trim().length > 0);
+          if (nonEmpty.length === 0) return;
+          rowCells.push(nonEmpty);
+          nonEmpty.forEach((c) => {
+            flatNonEmpty.push(c);
+            c.text.split(/\r?\n/).forEach((l) => {
+              if (/^(?:câu|bài)\s*\d+[\s.:\-)]/i.test(l.trim())) {
+                questionHeaderCount++;
+              }
+            });
+          });
+        });
+
+        if (flatNonEmpty.length === 0 || questionHeaderCount > 0) return null;
+
+        // Pattern 1: Self-contained cells (2x2, 1x4, 4x1) where each non-empty cell starts with A./B./C./D.
+        if (flatNonEmpty.length >= 2 && flatNonEmpty.length <= 4) {
+          const byLetter = new Map();
+          let allMatch = true;
+          let hasAnyBody = false;
+          let markedIndex = null;
+
+          for (const cell of flatNonEmpty) {
+            const rawTrimmedStart = cell.text.replace(/^\s+/, "");
+            const m = rawTrimmedStart.match(/^([A-D])(?:[.:)\/](?:[ \t]*\r?\n|[ \t]*)|[ \t]*\r?\n)([\s\S]*)$/);
+            if (!m) {
+              allMatch = false;
+              break;
+            }
+            const letter = m[1].toUpperCase();
+            const idx = letter.charCodeAt(0) - 65;
+            if (byLetter.has(idx)) {
+              allMatch = false;
+              break;
+            }
+            const body = m[2] || "";
+            if (body.trim().length > 0) hasAnyBody = true;
+            byLetter.set(idx, formatOptionWithLetter(letter, body));
+            if (markedIndex === null && isOptionCellHighlighted(cell.el)) {
+              markedIndex = idx;
+            }
+          }
+
+          if (allMatch && hasAnyBody && byLetter.size === flatNonEmpty.length) {
+            const sortedIndices = Array.from(byLetter.keys()).sort((a, b) => a - b);
+            const isSequentialFromA = sortedIndices.every((v, i) => v === i);
+            if (isSequentialFromA) {
+              return {
+                options: sortedIndices.map((i) => byLetter.get(i)),
+                markedIndex
+              };
+            }
+          }
+        }
+
+        // Pattern 2: Paired cells (4x2 or 2x4): | A. | content | (and optionally | B. | content |)
+        if (rowCells.length >= 2 && rowCells.every((r) => r.length === 2 || r.length === 4)) {
+          const byLetter = new Map();
+          let allPairsMatch = true;
+          let markedIndex = null;
+
+          for (const r of rowCells) {
+            for (let c = 0; c < r.length; c += 2) {
+              const labelCell = r[c];
+              const bodyCell = r[c + 1];
+              const labelMatch = labelCell.text.trim().match(/^([A-D])[.:)\/]$/);
+              if (!labelMatch || !bodyCell || !bodyCell.text.trim()) {
+                allPairsMatch = false;
+                break;
+              }
+              const letter = labelMatch[1].toUpperCase();
+              const idx = letter.charCodeAt(0) - 65;
+              if (byLetter.has(idx)) {
+                allPairsMatch = false;
+                break;
+              }
+              byLetter.set(idx, formatOptionWithLetter(letter, bodyCell.text));
+              if (markedIndex === null && isOptionCellHighlighted(bodyCell.el, labelCell.el)) {
+                markedIndex = idx;
+              }
+            }
+            if (!allPairsMatch) break;
+          }
+
+          if (allPairsMatch && byLetter.size === 4) {
+            return {
+              options: [0, 1, 2, 3].map((i) => byLetter.get(i)),
+              markedIndex
+            };
+          }
+        }
+
+        return null;
+      }
+
       function isQuestionContentTable(tableEl) {
+        if (extractOptionsFromOptionsTable(tableEl)) {
+          return false;
+        }
         const rows = extractRowsFromTableElement(tableEl);
         if (rows.length === 0) return false;
         const allCells = rows.flat().map((c) => c.trim()).filter(Boolean);
@@ -822,6 +995,38 @@
         const tables = Array.from(doc.body.querySelectorAll("table"));
 
         tables.forEach((table) => {
+          // Flatten A/B/C/D options tables (e.g., 2x2 HTML code tables) into clean <p> blocks
+          // so Gemini and fallback parsers receive unmistakable multi-line options and underline markers
+          const parsedOptTable = extractOptionsFromOptionsTable(table);
+          if (parsedOptTable && Array.isArray(parsedOptTable.options) && parsedOptTable.options.length >= 2) {
+            const frag = doc.createDocumentFragment();
+            parsedOptTable.options.forEach((optStr, optIdx) => {
+              const p = doc.createElement("p");
+              const lines = String(optStr || "").split(/\r?\n/);
+              lines.forEach((line, lineIdx) => {
+                if (lineIdx > 0) {
+                  p.appendChild(doc.createElement("br"));
+                }
+                if (lineIdx === 0 && parsedOptTable.markedIndex === optIdx) {
+                  const markerMatch = line.match(/^([A-D][.:)\/])([\s\S]*)$/);
+                  if (markerMatch) {
+                    const u = doc.createElement("u");
+                    u.textContent = markerMatch[1];
+                    p.appendChild(u);
+                    if (markerMatch[2]) {
+                      p.appendChild(doc.createTextNode(markerMatch[2]));
+                    }
+                    return;
+                  }
+                }
+                p.appendChild(doc.createTextNode(line));
+              });
+              frag.appendChild(p);
+            });
+            table.parentNode.replaceChild(frag, table);
+            return;
+          }
+
           if (!isQuestionContentTable(table)) return;
           const rows = extractRowsFromTableElement(table);
           if (rows.length === 0) return;
@@ -1218,6 +1423,57 @@
         });
       }
 
+      const EXPLANATION_HEADER_LINE_RE =
+        /^(?:[*_•\-–]\s*)?(?:giải\s+thích\s+chi\s+tiết|giải\s+thích|lời\s+giải(?:\s+chi\s+tiết)?|hướng\s+dẫn\s+(?:giải|chấm)|đáp\s+án\s+(?:chi\s+tiết|và\s+giải\s+thích))\s*[*_]*\s*(?:[:\-–.]\s*|$)/i;
+      const EXAM_FOOTER_LINE_RE =
+        /^(?:[-_=—–*]{2,}\s*hết\s*[-_=—–*]{2,}|hết\.?|trang\s+\d+\s*\/\s*\d+|mã\s+đề(?:\s+thi)?\s*[:.]?\s*\S*)$/i;
+
+      function splitEmbeddedExplanation(rawText) {
+        if (rawText === null || rawText === undefined) {
+          return { text: "", explanation: "" };
+        }
+        const str = String(rawText);
+        // 1. Explanation header starting on a new line (or at start of string)
+        const lineStartRe =
+          /(?:^|\r?\n)\s*(?:[*_•\-–]\s*)?(?:giải\s+thích\s+chi\s+tiết|giải\s+thích|lời\s+giải(?:\s+chi\s+tiết)?|hướng\s+dẫn\s+(?:giải|chấm)|đáp\s+án\s+(?:chi\s+tiết|và\s+giải\s+thích))\s*[*_]*\s*(?:[:\-–]\s*|\.(?=\s|$)\s*|\r?\n)([\s\S]*)$/i;
+        // 2. Unambiguous multi-word explanation header inline on the same line
+        const inlineStrongRe =
+          /\s+(?:[*_]\s*)?(?:giải\s+thích\s+chi\s+tiết|lời\s+giải\s+chi\s+tiết|hướng\s+dẫn\s+(?:giải|chấm)|đáp\s+án\s+(?:chi\s+tiết|và\s+giải\s+thích))\s*[*_]*\s*[:\-–]\s*([\s\S]*)$/i;
+        // 3. Shorter explanation header inline right after sentence-ending punctuation
+        const inlineAfterPunctRe =
+          /(?<=[.!?;)])\s+(?:[*_]\s*)?(?:giải\s+thích|lời\s+giải)\s*[*_]*\s*[:\-–]\s*([\s\S]*)$/i;
+
+        let match = str.match(lineStartRe);
+        if (!match) match = str.match(inlineStrongRe);
+        if (!match) match = str.match(inlineAfterPunctRe);
+
+        if (!match) {
+          // Still strip stray trailing exam footers (e.g. "--- HẾT ---", "Trang 4/4")
+          const cleanedNoFooter = str
+            .replace(/\r?\n\s*(?:[-_=—–*]{2,}\s*hết\s*[-_=—–*]{2,}|trang\s+\d+\s*\/\s*\d+)[\s\S]*$/i, "")
+            .trimEnd();
+          return { text: cleanedNoFooter, explanation: "" };
+        }
+
+        const cleanBody = str
+          .slice(0, match.index)
+          .replace(/\r?\n\s*(?:[-_=—–*]{2,}\s*hết\s*[-_=—–*]{2,}|trang\s+\d+\s*\/\s*\d+)[\s\S]*$/i, "")
+          .trimEnd();
+        const extractedExplanation = String(match[1] || "")
+          .replace(/\r?\n\s*(?:[-_=—–*]{2,}\s*hết\s*[-_=—–*]{2,}|trang\s+\d+\s*\/\s*\d+)[\s\S]*$/i, "")
+          .trim();
+        return { text: cleanBody, explanation: extractedExplanation };
+      }
+
+      function appendUniqueExplanation(existing, addition) {
+        const add = String(addition || "").trim();
+        if (!add) return existing || "";
+        const cur = String(existing || "").trim();
+        if (!cur) return add;
+        if (cur.includes(add.slice(0, Math.min(40, add.length)))) return cur;
+        return cur + "\n" + add;
+      }
+
       function ensureExamContentIntegrity(exam) {
         if (!exam) return exam;
 
@@ -1268,6 +1524,37 @@
                 ];
               }
             }
+
+            // Strip any solution/explanation accidentally leaked into Part I options (e.g. option D)
+            if (Array.isArray(q.options)) {
+              q.options = q.options.map((opt) => {
+                const { text: cleanOpt, explanation: leakedExp } = splitEmbeddedExplanation(opt);
+                if (leakedExp) {
+                  q.explanation = appendUniqueExplanation(q.explanation, leakedExp);
+                }
+                return cleanOpt;
+              });
+            }
+          });
+        }
+
+        if (Array.isArray(exam.part3)) {
+          exam.part3.forEach((q) => {
+            if (!q) return;
+            if (q.question) {
+              const { text: cleanQ, explanation: leakedExp } = splitEmbeddedExplanation(q.question);
+              q.question = cleanQ;
+              if (leakedExp) {
+                q.explanation = appendUniqueExplanation(q.explanation, leakedExp);
+              }
+            }
+            if (q.answer) {
+              const { text: cleanAns, explanation: leakedExp } = splitEmbeddedExplanation(q.answer);
+              q.answer = cleanAns;
+              if (leakedExp) {
+                q.explanation = appendUniqueExplanation(q.explanation, leakedExp);
+              }
+            }
           });
         }
 
@@ -1289,11 +1576,25 @@
               const t = String(sq.text || "").trim();
               return !/^(?:Phần\s+riêng|Phần\s+chung|Thí\s+sinh\s+chỉ\s+được\s+phép\s+chọn)/i.test(t);
             });
-            q.subQuestions.forEach((sq) => {
+            q.subQuestions.forEach((sq, sqIdx) => {
               if (sq && sq.text) {
-                sq.text = String(sq.text)
+                let cleanedSq = String(sq.text)
                   .replace(/\n\s*(?:B\.\s*Phần\s+riêng[\s\S]*|B[12]\.\s*(?:Khoa\s+học\s+máy\s+tính|Tin\s+học\s+ứng\s+dụng).*|Thí\s+sinh\s+chỉ\s+được\s+phép\s+chọn.*)$/im, "")
                   .trimEnd();
+                // Strip any solution/explanation accidentally leaked into sub-question text (especially ý d)
+                const { text: sqWithoutExp, explanation: leakedExp } = splitEmbeddedExplanation(cleanedSq);
+                sq.text = sqWithoutExp;
+                if (leakedExp) {
+                  const isMultiItemExp =
+                    /(?:^|[\s.,;])(?:ý\s*[a-d]|[a-d]\))\s*(?:đúng|sai|là|:|-)/i.test(leakedExp) ||
+                    sqIdx === q.subQuestions.length - 1 ||
+                    String(sq.id || "").toLowerCase() === "d";
+                  if (isMultiItemExp) {
+                    q.explanation = appendUniqueExplanation(q.explanation, leakedExp);
+                  } else {
+                    sq.explanation = appendUniqueExplanation(sq.explanation, leakedExp);
+                  }
+                }
               }
             });
           }
@@ -1411,7 +1712,7 @@
       }
       window.ensureExamContentIntegrity = ensureExamContentIntegrity;
 
-      function formatQuestionContent(rawText) {
+      function formatQuestionContent(rawText, options = {}) {
         if (rawText === null || rawText === undefined) return "";
         let normalized = normalizeQuestionTables(rawText);
 
@@ -1444,13 +1745,13 @@
         while ((match = tokenRegex.exec(normalized)) !== null) {
           const beforeText = normalized.slice(lastIndex, match.index).replace(/\n+$/, "");
           if (beforeText) {
-            resultHtml += formatCodeInText(beforeText);
+            resultHtml += formatCodeInText(beforeText, options);
           }
           try {
             const rows = JSON.parse(match[1]);
             resultHtml += renderTableFromRows(rows);
           } catch (e) {
-            resultHtml += formatCodeInText(match[1]);
+            resultHtml += formatCodeInText(match[1], options);
           }
           lastIndex = tokenRegex.lastIndex;
         }
@@ -1464,9 +1765,9 @@
               const idx = m.index + m[0].length;
               const partA = remaining.slice(0, idx).replace(/\n+$/, "");
               const partB = remaining.slice(idx).replace(/^\n+/, "");
-              resultHtml += formatCodeInText(partA) + formMockupHtml + formatCodeInText(partB);
+              resultHtml += formatCodeInText(partA, options) + formMockupHtml + formatCodeInText(partB, options);
             } else {
-              resultHtml += formatCodeInText(remaining) + formMockupHtml;
+              resultHtml += formatCodeInText(remaining, options) + formMockupHtml;
             }
           } else if (injectMemberFormMockup) {
             const splitRegex = /(biểu\s+mẫu\s+đăng\s+k[íý]\s+trực\s+tuyến\s+như\s+sau\s*:?)\s*/i;
@@ -1475,12 +1776,12 @@
               const idx = m.index + m[0].length;
               const partA = remaining.slice(0, idx).replace(/\n+$/, "");
               const partB = remaining.slice(idx).replace(/^\n+/, "");
-              resultHtml += formatCodeInText(partA) + memberFormMockupHtml + formatCodeInText(partB);
+              resultHtml += formatCodeInText(partA, options) + memberFormMockupHtml + formatCodeInText(partB, options);
             } else {
-              resultHtml += formatCodeInText(remaining) + memberFormMockupHtml;
+              resultHtml += formatCodeInText(remaining, options) + memberFormMockupHtml;
             }
           } else {
-            resultHtml += formatCodeInText(remaining);
+            resultHtml += formatCodeInText(remaining, options);
           }
         }
         return resultHtml;
@@ -3713,6 +4014,310 @@
         return examData;
       }
 
+      function splitInlineOptionsSafely(lineText) {
+        const trimmed = String(lineText || "").trim();
+        if (!/^[A-D][.:)\/]/.test(trimmed)) return [trimmed];
+
+        // Find candidate option markers (A. at start, and B./C./D. preceded by whitespace and followed by whitespace/EOL)
+        const markers = [{ letter: trimmed[0], idx: trimmed.charCodeAt(0) - 65, pos: 0 }];
+        const nextRe = /\s+([B-D])[.:)\/](?=\s|$)/g;
+        let m;
+        while ((m = nextRe.exec(trimmed)) !== null) {
+          const letterIdx = m[1].charCodeAt(0) - 65;
+          const prevIdx = markers[markers.length - 1].idx;
+          if (letterIdx > prevIdx) {
+            markers.push({
+              letter: m[1],
+              idx: letterIdx,
+              pos: m.index + (m[0].length - 2)
+            });
+          }
+        }
+
+        if (markers.length === 1) return [trimmed];
+        const parts = [];
+        for (let i = 0; i < markers.length; i++) {
+          const start = markers[i].pos;
+          const end = i + 1 < markers.length ? markers[i + 1].pos : trimmed.length;
+          const seg = trimmed.slice(start, end).trim();
+          if (seg) parts.push(seg);
+        }
+        return parts;
+      }
+
+      function extractPart1QuestionsFromHtml(cleanHtml) {
+        const questions = [];
+        if (!cleanHtml || typeof cleanHtml !== "string") return questions;
+
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(cleanHtml, "text/html");
+        const entries = [];
+
+        function walkNode(node) {
+          if (!node || node.nodeType !== 1) return;
+          const tag = node.tagName.toUpperCase();
+          if (tag === "TABLE") {
+            const optTable = extractOptionsFromOptionsTable(node);
+            if (optTable) {
+              entries.push({ type: "options_table", options: optTable.options, markedIndex: optTable.markedIndex });
+            }
+            return;
+          }
+          const blockTags = ["P", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "DIV", "SECTION", "ARTICLE", "UL", "OL"];
+          const children = Array.from(node.children || []);
+          const hasBlockChild = children.some((c) =>
+            [...blockTags, "TABLE", "TR", "TBODY", "THEAD", "TD", "TH"].includes(c.tagName.toUpperCase())
+          );
+          if (hasBlockChild) {
+            children.forEach((c) => walkNode(c));
+            return;
+          }
+          if (["P", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "DIV"].includes(tag)) {
+            const htmlParts = node.innerHTML.split(/<br\s*\/?>/i);
+            htmlParts.forEach((part) => {
+              const temp = document.createElement("div");
+              temp.innerHTML = part.replace(/\t/g, "    ").replace(/&nbsp;/gi, " ");
+              const rawText = temp.textContent.replace(/\u00a0/g, " ").trimEnd();
+              if (rawText.trim()) {
+                entries.push({ type: "line", text: rawText, element: temp });
+              }
+            });
+          }
+        }
+
+        walkNode(doc.body);
+
+        let currentPart = 1;
+        let currentQ = null;
+        let currentOptIdx = null;
+        let inExplanation = false;
+
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (entry.type === "options_table") {
+            if (currentPart === 1 && currentQ && !inExplanation) {
+              currentQ.options = entry.options.slice(0, 4);
+              if (entry.markedIndex !== null && currentQ.markedAnswer === null) {
+                currentQ.markedAnswer = entry.markedIndex;
+              }
+              currentOptIdx = null;
+            }
+            continue;
+          }
+
+          const rawText = entry.text;
+          const trimmed = rawText.trim();
+          const el = entry.element;
+
+          if (/^(?:(?:[IVX]+|\d+|[A-Z])[.:)\-\s]+)?(?:bảng\s+đáp\s+án|hướng\s+dẫn\s+chấm)\b/i.test(trimmed)) {
+            currentPart = 0;
+            currentQ = null;
+            currentOptIdx = null;
+            inExplanation = false;
+            continue;
+          }
+          if (/^(?:mục\s+|phần\s+|part\s*)(?:iii|3)\b/i.test(trimmed) && !/bảng\s+đáp\s+án/i.test(trimmed)) {
+            currentPart = 3;
+            currentQ = null;
+            currentOptIdx = null;
+            inExplanation = false;
+            continue;
+          } else if (/^(?:mục\s+|phần\s+|part\s*)(?:ii|2)\b/i.test(trimmed)) {
+            currentPart = 2;
+            currentQ = null;
+            currentOptIdx = null;
+            inExplanation = false;
+            continue;
+          } else if (/^(?:mục\s+|phần\s+|part\s*)(?:i|1)\b/i.test(trimmed)) {
+            currentPart = 1;
+            currentQ = null;
+            currentOptIdx = null;
+            inExplanation = false;
+            continue;
+          }
+
+          if (currentPart !== 1) continue;
+
+          // Inline question + 4 options on one line
+          const inlineMatch = trimmed.match(
+            /^((?:[Cc]âu|[Bb]ài)\s*(\d+)[\s.:\-)]\s*.*?)\s+(A[.:)\/]\s+.*?)\s+(B[.:)\/]\s+.*?)\s+(C[.:)\/]\s+.*?)\s+(D[.:)\/]\s+.*)$/
+          );
+          if (inlineMatch) {
+            const marked = findMarkedOptionIndexInElement(el);
+            currentQ = {
+              docQuestionNum: parseInt(inlineMatch[2], 10),
+              questionText: inlineMatch[1].trim(),
+              options: [inlineMatch[3].trim(), inlineMatch[4].trim(), inlineMatch[5].trim(), inlineMatch[6].trim()],
+              markedAnswer: marked
+            };
+            questions.push(currentQ);
+            currentOptIdx = null;
+            inExplanation = false;
+            continue;
+          }
+
+          const qMatch = trimmed.match(/^(?:câu|bài)\s*(\d+)(?:[\s.:\-)].*)?$/i);
+          if (qMatch) {
+            currentQ = {
+              docQuestionNum: parseInt(qMatch[1], 10),
+              questionText: trimmed,
+              options: [null, null, null, null],
+              markedAnswer: null
+            };
+            questions.push(currentQ);
+            currentOptIdx = null;
+            inExplanation = false;
+            continue;
+          }
+
+          if (!currentQ) continue;
+
+          if (/^(?:giải\s+thích|lời\s+giải|hướng\s+dẫn|---+\s*hết\s*---+)/i.test(trimmed)) {
+            inExplanation = true;
+            currentOptIdx = null;
+            continue;
+          }
+          if (inExplanation) continue;
+
+          // Handle missing-A inline line (e.g. "12    B. 16    C. 17    D. 20")
+          const missingAInline = trimmed.match(/^(\S+)\s+(B[.:)\/]\s*\S+)\s+(C[.:)\/]\s*\S+)\s+(D[.:)\/]\s*\S+)$/i);
+          if (missingAInline && currentQ.options.every((o) => !o)) {
+            currentQ.options = [
+              `A. ${missingAInline[1]}`,
+              missingAInline[2].trim(),
+              missingAInline[3].trim(),
+              missingAInline[4].trim()
+            ];
+            currentOptIdx = 3;
+            const marked = findMarkedOptionIndexInElement(el);
+            if (marked !== null && currentQ.markedAnswer === null) currentQ.markedAnswer = marked;
+            continue;
+          }
+
+          if (/^[A-D][.:)\/](?:\s|$)/.test(trimmed) || /^[A-D][.:)\/]\S/.test(trimmed)) {
+            const parts = splitInlineOptionsSafely(trimmed);
+            parts.forEach((part) => {
+              const pm = part.match(/^([A-D])[.:)\/]([\s\S]*)$/);
+              if (pm) {
+                const idx = pm[1].charCodeAt(0) - 65;
+                currentQ.options[idx] = formatOptionWithLetter(pm[1], pm[2]);
+                currentOptIdx = idx;
+              }
+            });
+            const marked = findMarkedOptionIndexInElement(el);
+            if (marked !== null && currentQ.markedAnswer === null) {
+              currentQ.markedAnswer = marked;
+            }
+          } else if (currentOptIdx !== null) {
+            // Continuation line belonging to the current Part I option (e.g. multi-line HTML/CSS/code or [[IMG_k]])
+            if (!/^(?:trang\s+\d+\/\d+|mã\s+đề\b)/i.test(trimmed)) {
+              const existing = currentQ.options[currentOptIdx] || `${String.fromCharCode(65 + currentOptIdx)}.`;
+              currentQ.options[currentOptIdx] = existing + "\n" + rawText;
+            }
+          }
+        }
+
+        return questions.map((item) => {
+          const withoutPrefix = String(item.questionText || "").replace(/^(?:câu|bài)\s*\d+[\s.:\-]+/i, "").trim();
+          const openingSnippet = withoutPrefix.replace(/\s+/g, " ").slice(0, 36).toLowerCase();
+          return {
+            docQuestionNum: item.docQuestionNum,
+            openingSnippet,
+            options: item.options.map((o) => (typeof o === "string" ? o : "")),
+            markedAnswer: item.markedAnswer
+          };
+        });
+      }
+
+      function stripOptionLetterPrefix(str) {
+        return String(str || "").replace(/^[A-D][.:)\/](?:[ \t]*\r?\n|[ \t]*)/, "");
+      }
+
+      function reconcilePart1OptionsFromDoc(examData, cleanHtml) {
+        if (!examData || !Array.isArray(examData.part1) || examData.part1.length === 0) {
+          return examData;
+        }
+        const docQuestions = extractPart1QuestionsFromHtml(cleanHtml);
+        if (docQuestions.length === 0) return examData;
+
+        const usedDocIndices = new Set();
+
+        examData.part1.forEach((q, idx) => {
+          if (!q) return;
+          const aiRaw = String(q.question || "").trim();
+          const aiClean = aiRaw.replace(/^(?:câu|bài)\s*\d+[\s.:\-]+/i, "").trim();
+          const aiOpening = aiClean.replace(/\s+/g, " ").slice(0, 36).toLowerCase();
+          const numMatch = aiRaw.match(/^(?:câu|bài)\s*(\d+)/i);
+          const qNum = numMatch ? parseInt(numMatch[1], 10) : q.id || idx + 1;
+
+          let matchedIdx = -1;
+          if (docQuestions.length === examData.part1.length && docQuestions[idx]) {
+            matchedIdx = idx;
+          } else {
+            for (let dIdx = 0; dIdx < docQuestions.length; dIdx++) {
+              if (usedDocIndices.has(dIdx)) continue;
+              const dq = docQuestions[dIdx];
+              const cmpLen = Math.min(20, aiOpening.length, dq.openingSnippet.length);
+              if (cmpLen >= 10 && aiOpening.slice(0, cmpLen) === dq.openingSnippet.slice(0, cmpLen)) {
+                matchedIdx = dIdx;
+                break;
+              }
+            }
+            if (matchedIdx === -1) {
+              matchedIdx = docQuestions.findIndex(
+                (dq, dIdx) => !usedDocIndices.has(dIdx) && dq.docQuestionNum === qNum
+              );
+            }
+          }
+
+          if (matchedIdx === -1) return;
+          usedDocIndices.add(matchedIdx);
+
+          const docItem = docQuestions[matchedIdx];
+          if (!docItem || !Array.isArray(docItem.options)) return;
+
+          const validDocOptCount = docItem.options.filter((o) => stripOptionLetterPrefix(o).trim().length > 0).length;
+          if (validDocOptCount < 2) return;
+
+          if (!Array.isArray(q.options)) q.options = [];
+          while (q.options.length < 4 && docItem.options[q.options.length]) {
+            q.options.push("");
+          }
+
+          for (let optIdx = 0; optIdx < 4; optIdx++) {
+            const docOpt = docItem.options[optIdx] || "";
+            const docBody = stripOptionLetterPrefix(docOpt).trim();
+            if (!docBody) continue;
+
+            const aiOpt = q.options[optIdx] !== undefined && q.options[optIdx] !== null ? String(q.options[optIdx]) : "";
+            const aiBody = stripOptionLetterPrefix(aiOpt).trim();
+
+            const aiEmpty = aiBody.length === 0;
+            const docHasHtmlTags = /<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^>]*)?>/.test(docBody);
+            const aiLostHtmlTags = docHasHtmlTags && !/<\/?[a-zA-Z]/.test(aiBody);
+            const docImgTokens = docBody.match(/\[\[IMG_\d+\]\]/g) || [];
+            const aiMissingImgs = docImgTokens.some((tok) => !aiBody.includes(tok));
+            const docLineCount = docBody.split(/\r?\n/).filter((l) => l.trim()).length;
+            const aiLineCount = aiBody.split(/\r?\n/).filter((l) => l.trim()).length;
+            const aiCollapsedOrTruncated =
+              (docLineCount >= 2 && aiLineCount < docLineCount) ||
+              (docBody.replace(/\s+/g, "").length >= 12 &&
+                aiBody.replace(/\s+/g, "").length < docBody.replace(/\s+/g, "").length * 0.75);
+
+            if (aiEmpty || aiLostHtmlTags || aiMissingImgs || aiCollapsedOrTruncated) {
+              q.options[optIdx] = docOpt;
+            }
+          }
+
+          // Also apply underlined answer detected directly from options table if not yet set
+          if (docItem.markedAnswer !== null && typeof docItem.markedAnswer === "number") {
+            q._docMarkedAnswer = docItem.markedAnswer;
+          }
+        });
+
+        return examData;
+      }
+
       async function parseExamWithGemini(html, examType) {
         const { htmlWithImageTokens, extractedImages } = await preprocessImagesInHtml(html);
         const { cleanHtml, answerKey } = extractAnswerKeyAndStripFromHtml(htmlWithImageTokens);
@@ -3734,6 +4339,7 @@ QUY TẮC CHỈ SỐ ĐÁP ÁN PHẦN I (CỰC KỲ QUAN TRỌNG - 0-BASED):
   * Đáp án D => answer = 3
 - TUYỆT ĐỐI KHÔNG dùng 1, 2, 3, 4 và KHÔNG BAO GIỜ trả về 4!
 - Lưu ý: Trong đề thi, chữ cái đầu của cả 4 phương án (<strong>A.</strong>, <strong>B.</strong>, <strong>C.</strong>, <strong>D.</strong>) thường đều được in đậm; chỉ phương án nào được GẠCH CHÂN (<u>...</u>), tô màu đỏ hoặc đánh dấu đặc biệt (ví dụ <strong><u>C.</u></strong>) mới là đáp án đúng!
+- QUY TẮC NỘI DUNG PHƯƠNG ÁN PHẦN I: Nếu 4 phương án A, B, C, D chứa mã nguồn nhiều dòng (HTML như <label...>, <input...>, <fieldset>...</fieldset>, CSS, SQL, Python, C++), bảng phương án hoặc hình ảnh [[IMG_k]], BẮT BUỘC trích xuất ĐẦY ĐỦ 100% nội dung từng phương án (giữ nguyên mọi thẻ HTML dưới dạng văn bản thuần và giữ nguyên ký tự xuống dòng \\n). TUYỆT ĐỐI KHÔNG để trống phương án hoặc chỉ ghi "A.", "B.", "C.", "D."!
 
 Phần II: Câu hỏi trắc nghiệm Đúng/Sai. Mỗi câu hỏi lớn có 4 ý nhỏ (a, b, c, d). Mỗi ý nhỏ phải được xác định là Đúng (true) hoặc Sai (false). Đối với đề Loại 3, Phần II gồm đúng 7 câu (Câu 1 đến Câu 7: 3 câu Phần chung, 2 câu Khoa học máy tính, 2 câu Tin học ứng dụng). PHẢI TRÍCH XUẤT ĐẦY ĐỦ CẢ 7 CÂU.
 QUY TẮC NHẬN DIỆN ĐÁP ÁN PHẦN II (RẤT QUAN TRỌNG): 
@@ -3751,11 +4357,12 @@ YÊU CẦU CỰC KỲ QUAN TRỌNG:
 3. Nếu không thấy đáp án được đánh dấu, hãy sử dụng kiến thức chuyên môn để giải và đưa ra đáp án chính xác nhất.
 4. Đối với Phần II: Đảm bảo trích xuất đầy đủ tất cả các ý nhỏ (a, b, c, d) cho mỗi câu hỏi lớn. PHẢI trích xuất đủ các câu của Phần II theo đúng thứ tự xuất hiện (ví dụ: Câu 1, Câu 2, Câu 3... hoặc 1..7).
    - QUY TẮC ĐỀ DẪN PHẦN II (CỰC KỲ QUAN TRỌNG): PHẢI trích xuất NGUYÊN VĂN 100% toàn bộ phần đề dẫn (trường "question") của mỗi câu hỏi Phần II từ đầu câu cho đến ngay trước ý a). TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt, KHÔNG ĐƯỢC cắt bỏ dữ kiện, và KHÔNG BAO GIỜ thay thế các đoạn liệt kê hay danh sách gạch đầu dòng (<ul>/<li>) bằng dấu ba chấm ("..." hoặc "…"). Nếu đề dẫn có các ý liệt kê (<ul><li>...</li></ul> hoặc gạch đầu dòng), BẮT BUỘC giữ đầy đủ từng ý trên một dòng riêng bắt đầu bằng ký tự "• " (ngăn cách bằng \n).
-   - QUAN TRỌNG VỀ ĐOẠN CODE/CÂU LỆNH SQL TRONG PHẦN II: Nếu sau một ý nhỏ (a, b, c, d) có chứa đoạn code (câu lệnh SQL như CREATE TABLE, ALTER TABLE, DELETE FROM, SELECT, UPDATE..., hoặc code Python, C++, HTML...) hoặc các câu văn tiếp theo thuộc về ý đó, bạn BẮT BUỘC phải trích xuất TOÀN BỘ đoạn code/câu lệnh và văn bản đó vào trường 'text' của ý nhỏ tương ứng. TUYỆT ĐỐI KHÔNG ĐƯỢC CẮT BỎ, KHÔNG ĐƯỢC CHỈ LẤY DÒNG TIÊU ĐỀ DẪN!
+   - QUAN TRỌNG VỀ ĐOẠN CODE/CÂU LỆNH SQL TRONG PHẦN II: Nếu sau một ý nhỏ (a, b, c, d) có chứa đoạn code (câu lệnh SQL như CREATE TABLE, ALTER TABLE, DELETE FROM, SELECT, UPDATE..., hoặc code Python, C++, HTML...) hoặc các câu văn tiếp theo thuộc nội dung đề của ý đó, bạn BẮT BUỘC phải trích xuất TOÀN BỘ đoạn code/câu lệnh và văn bản đó vào trường 'text' của ý nhỏ tương ứng. TUYỆT ĐỐI KHÔNG ĐƯỢC CẮT BỎ, KHÔNG ĐƯỢC CHỈ LẤY DÒNG TIÊU ĐỀ DẪN!
+   - TUYỆT ĐỐI KHÔNG ĐƯA LỜI GIẢI VÀO Ý NHỎ (ĐẶC BIỆT LÀ Ý d): Các đoạn bắt đầu bằng "Giải thích chi tiết:", "Giải thích:", "Lời giải:", "Hướng dẫn giải:", "Đáp án chi tiết:" xuất hiện sau ý d) (hoặc sau bất kỳ ý nào) KHÔNG PHẢI là nội dung câu hỏi/ý nhỏ — TUYỆT ĐỐI KHÔNG được gộp vào trường "text" của ý d) hay bất kỳ "subQuestions[].text" nào, mà PHẢI tách riêng đưa vào trường "explanation" của câu hỏi đó.
 5. Giữ nguyên định dạng bảng, hình ảnh, văn bản quan trọng, công thức, thẻ HTML hoặc mã nguồn (code) trong nội dung câu hỏi:
    - QUY TẮC BẢNG: Nếu trong nội dung câu hỏi có ký hiệu đánh dấu bảng dạng [[TABLE_0]], [[TABLE_1]]..., bạn BẮT BUỘC phải giữ nguyên chính xác ký hiệu [[TABLE_0]], [[TABLE_1]]... tại đúng vị trí xuất hiện trong trường "question" (ví dụ: "Câu 25. Chọn một trong hai ngôn ngữ...\n[[TABLE_0]]\nKết quả in ra là:"). TUYỆT ĐỐI KHÔNG xóa ký hiệu [[TABLE_...]] và KHÔNG tự ý gộp nội dung bảng thành văn bản phẳng.
    - QUY TẮC HÌNH ẢNH: Nếu trong nội dung câu hỏi, ý nhỏ (a, b, c, d) hoặc phương án có ký hiệu đánh dấu hình ảnh dạng [[IMG_0]], [[IMG_1]]..., bạn BẮT BUỘC phải giữ nguyên chính xác ký hiệu [[IMG_0]], [[IMG_1]]... tại đúng vị trí xuất hiện (ví dụ: "Câu 17. Cho biểu mẫu sau trên một trang web:\n[[IMG_0]]\nPhương án nào sau đây nêu đúng đoạn mã HTML dùng để thực hiện dòng số 2?"). TUYỆT ĐỐI KHÔNG xóa hoặc bỏ sót bất kỳ ký hiệu [[IMG_...]] nào.
-   - Nếu trong câu hỏi hoặc các phương án có chứa thẻ HTML (ví dụ: <style>, <link>, <head>, <script>, <div>...) hoặc toán tử so sánh (<, >), HÃY GIỮ NGUYÊN dưới dạng chuỗi văn bản thuần túy (không tự ý xóa thẻ hay cắt bớt).
+   - Nếu trong câu hỏi hoặc các phương án có chứa thẻ HTML (ví dụ: <style>, <link>, <head>, <script>, <div>, <label>, <input>, <fieldset>...) hoặc toán tử so sánh (<, >), HÃY GIỮ NGUYÊN dưới dạng chuỗi văn bản thuần túy (không tự ý xóa thẻ hay cắt bớt).
    - PHẢI sử dụng ký tự xuống dòng (\n) để tách biệt các dòng code. TUYỆT ĐỐI KHÔNG được gộp các dòng code lại với nhau thành một dòng.
    - PHẢI giữ nguyên các khoảng trắng thụt lề (indentation) ở đầu dòng để code (như Python) có cấu trúc đúng.
    - Luôn chèn ít nhất một ký tự xuống dòng (\n) giữa phần câu hỏi dẫn và phần mã nguồn.
@@ -3763,7 +4370,7 @@ YÊU CẦU CỰC KỲ QUAN TRỌNG:
 7. Đảm bảo các ID câu hỏi trong mỗi phần là số thứ tự tăng dần liên tục (1, 2, 3...).
 8. Nếu đề thi KHÔNG CÓ đủ 3 phần (ví dụ chỉ có bài tập tự luận/code), hãy đưa tất cả vào "part3" (trả lời ngắn/tự luận) và để part1, part2 là mảng rỗng [].
 9. Nếu đề thi dùng từ "Bài 1", "Bài 2" thay vì "Câu 1", hãy coi đó là các câu hỏi.
-10. Trích xuất CHÍNH XÁC "Giải thích chi tiết" hoặc "Giải thích" nếu có trong đề thi và lưu vào thuộc tính "explanation" (nếu không có thì để rỗng hoặc null, tuyệt đối không tự bịa ra giải thích nếu đề bài không có).
+10. Trích xuất CHÍNH XÁC "Giải thích chi tiết", "Giải thích", "Lời giải" hoặc "Hướng dẫn giải" nếu có trong đề thi và CHỈ lưu vào thuộc tính "explanation" (TUYỆT ĐỐI KHÔNG để xuất hiện trong "question", "options" hay "subQuestions[].text"; nếu đề bài không có giải thích thì để rỗng hoặc null, không tự bịa).
 
 Nội dung HTML cần phân tích:
 ${processedHtml}${tableRefNotes}`;
@@ -3795,7 +4402,16 @@ ${processedHtml}${tableRefNotes}`;
           parsedData.part2.forEach((q, idx) => { q.id = idx + 1; });
           parsedData.part3.forEach((q, idx) => { q.id = idx + 1; });
 
+          reconcilePart1OptionsFromDoc(parsedData, cleanHtml);
           applyDeterministicAnswersFromDoc(parsedData, cleanHtml, answerKey);
+          parsedData.part1.forEach((q) => {
+            if (q && typeof q._docMarkedAnswer === "number") {
+              if (!answerKey || !answerKey.part1ByNum || !answerKey.part1ByNum.has(q.id)) {
+                q.answer = q._docMarkedAnswer;
+              }
+              delete q._docMarkedAnswer;
+            }
+          });
           reconcilePart2StemsFromDoc(parsedData, processedHtml);
           return restoreTablesInExamData(parsedData, extractedTables, extractedImages);
         } catch (error) {
@@ -3803,7 +4419,16 @@ ${processedHtml}${tableRefNotes}`;
           showAlert("Lỗi khi dùng AI phân tích đề thi: " + error.message + "\n\nĐang chuyển sang chế độ phân tích cơ bản (có thể không chính xác).");
           // Fallback to manual parser if Gemini fails
           const fallbackData = parseExamHTML(processedHtml);
+          reconcilePart1OptionsFromDoc(fallbackData, cleanHtml);
           applyDeterministicAnswersFromDoc(fallbackData, cleanHtml, answerKey);
+          fallbackData.part1.forEach((q) => {
+            if (q && typeof q._docMarkedAnswer === "number") {
+              if (!answerKey || !answerKey.part1ByNum || !answerKey.part1ByNum.has(q.id)) {
+                q.answer = q._docMarkedAnswer;
+              }
+              delete q._docMarkedAnswer;
+            }
+          });
           reconcilePart2StemsFromDoc(fallbackData, processedHtml);
           return restoreTablesInExamData(fallbackData, extractedTables, extractedImages);
         }
@@ -4017,19 +4642,27 @@ ${processedHtml}${tableRefNotes}`;
                 text = `A. ${missingAInline[1]} ${missingAInline[2]} ${missingAInline[3]} ${missingAInline[4]}`;
               }
               let isOptionLine = /^[A-D][.:)\/]/.test(text.trim());
-              if (/^Giải\s+thích(?:\s+chi\s+tiết)?\s*[:.]/i.test(text.trim())) {
-                const expText = text.trim().replace(/^Giải\s+thích(?:\s+chi\s+tiết)?\s*[:.]\s*/i, "").trim();
-                currentQuestion.explanation = currentQuestion.explanation
-                  ? currentQuestion.explanation + "\n" + expText
-                  : expText;
+              if (EXPLANATION_HEADER_LINE_RE.test(text.trim())) {
+                currentQuestion._inExplanation = true;
+                const expText = text.trim().replace(EXPLANATION_HEADER_LINE_RE, "").trim();
+                if (expText) {
+                  currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, expText);
+                }
+              } else if (currentQuestion._inExplanation) {
+                if (!EXAM_FOOTER_LINE_RE.test(text.trim())) {
+                  currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, text.trim());
+                }
               } else if (isOptionLine) {
-                // Tách các lựa chọn nếu chúng nằm trên cùng 1 dòng
-                const parts = text
-                  .split(/(?=(?:^|\s)[A-D][.:)\/])/)
-                  .filter((p) => p.trim());
+                // Tách các lựa chọn nếu chúng nằm trên cùng 1 dòng (không tách nhầm C/C++)
+                const parts = splitInlineOptionsSafely(text.trim());
                 parts.forEach((part) => {
                   if (/^[A-D][.:)\/]/.test(part.trim()) && currentQuestion.options.length < 4) {
-                    currentQuestion.options.push(part.trim());
+                    const { text: cleanPart, explanation: inlineExp } = splitEmbeddedExplanation(part.trim());
+                    currentQuestion.options.push(cleanPart);
+                    if (inlineExp) {
+                      currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, inlineExp);
+                      currentQuestion._inExplanation = true;
+                    }
                   }
                 });
 
@@ -4040,14 +4673,33 @@ ${processedHtml}${tableRefNotes}`;
                 }
               } else if (currentQuestion.options.length === 0) {
                 currentQuestion.question += "\n" + text;
-              } else if (currentQuestion.explanation) {
-                currentQuestion.explanation += "\n" + text.trim();
+              } else if (currentQuestion.options.length > 0 && !EXAM_FOOTER_LINE_RE.test(text.trim())) {
+                // Append multi-line option continuation (e.g. HTML/CSS/code lines following "A.")
+                const { text: cleanCont, explanation: inlineExp } = splitEmbeddedExplanation(text);
+                if (cleanCont) {
+                  currentQuestion.options[currentQuestion.options.length - 1] += "\n" + cleanCont;
+                }
+                if (inlineExp) {
+                  currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, inlineExp);
+                  currentQuestion._inExplanation = true;
+                }
               }
             } else if (currentPart === 2) {
               if (!currentQuestion.subQuestions) currentQuestion.subQuestions = [];
-              const isStatement = /^[a-d][.:)\/]/i.test(text.trim());
-              if (isStatement) {
-                const trimmedStmt = text.trim();
+              const trimmedP2 = text.trim();
+              const isStatement = !currentQuestion._inExplanation && /^[a-d][.:)\/]/i.test(trimmedP2);
+              if (EXPLANATION_HEADER_LINE_RE.test(trimmedP2)) {
+                currentQuestion._inExplanation = true;
+                const expText = trimmedP2.replace(EXPLANATION_HEADER_LINE_RE, "").trim();
+                if (expText) {
+                  currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, expText);
+                }
+              } else if (currentQuestion._inExplanation) {
+                if (!EXAM_FOOTER_LINE_RE.test(trimmedP2)) {
+                  currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, trimmedP2);
+                }
+              } else if (isStatement) {
+                const trimmedStmt = trimmedP2;
                 let isTrue =
                   /\(\s*(?:đ|đúng)\s*\)\s*$/i.test(trimmedStmt) ||
                   /[-–:]\s*đúng\s*$/i.test(trimmedStmt);
@@ -4058,7 +4710,7 @@ ${processedHtml}${tableRefNotes}`;
                   isTrue = true;
                 }
 
-                const letterMatch = text.trim().match(/^([a-d])[.:)\/]\s*(.*)/i);
+                const letterMatch = trimmedP2.match(/^([a-d])[.:)\/]\s*([\s\S]*)/i);
                 const letter = letterMatch
                   ? letterMatch[1].toLowerCase()
                   : String.fromCharCode(
@@ -4069,40 +4721,68 @@ ${processedHtml}${tableRefNotes}`;
                   .replace(/\s*\(\s*(?:đ|s|đúng|sai)\s*\)\s*$/i, "")
                   .replace(/\s*[-–:]\s*(?:đúng|sai)\s*$/i, "");
 
+                const { text: stmtWithoutExp, explanation: inlineExp } = splitEmbeddedExplanation(cleanText);
+                if (inlineExp) {
+                  currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, inlineExp);
+                  if (letter === "d" || currentQuestion.subQuestions.length >= 3) {
+                    currentQuestion._inExplanation = true;
+                  }
+                }
+
                 currentQuestion.subQuestions.push({
                   id: letter,
-                  text: cleanText,
+                  text: stmtWithoutExp,
                   answer: isTrue,
                 });
               } else if (currentQuestion.subQuestions.length === 0) {
                 const isUlBullet = Boolean(blocks[i].isUlBullet);
                 if (isUlBullet) {
-                  const cleanedBullet = text.trim().replace(/^(?:[•◦▪●\uf0b7]\s*|[-–]\s+)/, "").trim();
+                  const cleanedBullet = trimmedP2.replace(/^(?:[•◦▪●\uf0b7]\s*|[-–]\s+)/, "").trim();
                   currentQuestion.question += "\n• " + cleanedBullet;
                 } else {
                   currentQuestion.question += "\n" + text;
                 }
-              } else {
+              } else if (!EXAM_FOOTER_LINE_RE.test(trimmedP2)) {
                 const lastSub = currentQuestion.subQuestions[currentQuestion.subQuestions.length - 1];
-                if (lastSub) {
-                  lastSub.text += "\n" + text;
+                const { text: cleanCont, explanation: inlineExp } = splitEmbeddedExplanation(text);
+                if (lastSub && cleanCont) {
+                  lastSub.text += "\n" + cleanCont;
+                }
+                if (inlineExp) {
+                  currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, inlineExp);
+                  currentQuestion._inExplanation = true;
                 }
               }
             } else if (currentPart === 3) {
-              if (
-                text.trim().toLowerCase().startsWith("đáp án:") ||
-                text.trim().toLowerCase().startsWith("trả lời:")
+              const trimmedP3 = text.trim();
+              if (EXPLANATION_HEADER_LINE_RE.test(trimmedP3)) {
+                currentQuestion._inExplanation = true;
+                const expText = trimmedP3.replace(EXPLANATION_HEADER_LINE_RE, "").trim();
+                if (expText) {
+                  currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, expText);
+                }
+              } else if (currentQuestion._inExplanation) {
+                if (!EXAM_FOOTER_LINE_RE.test(trimmedP3)) {
+                  currentQuestion.explanation = appendUniqueExplanation(currentQuestion.explanation, trimmedP3);
+                }
+              } else if (
+                trimmedP3.toLowerCase().startsWith("đáp án:") ||
+                trimmedP3.toLowerCase().startsWith("trả lời:")
               ) {
-                currentQuestion.answer = text
-                  .trim()
+                currentQuestion.answer = trimmedP3
                   .replace(/^(đáp án|trả lời):\s*/i, "")
                   .trim();
-              } else if (!currentQuestion.answer) {
+              } else if (!currentQuestion.answer && !EXAM_FOOTER_LINE_RE.test(trimmedP3)) {
                 currentQuestion.question += "\n" + text;
               }
             }
           }
         }
+
+        // Remove temporary parser state flags
+        [...newExamData.part1, ...newExamData.part2, ...newExamData.part3].forEach((q) => {
+          if (q && "_inExplanation" in q) delete q._inExplanation;
+        });
 
         // Xử lý các câu hỏi thiếu options (có thể do format lạ)
         newExamData.part1.forEach((q) => {
@@ -4501,7 +5181,7 @@ ${processedHtml}${tableRefNotes}`;
                 state.answers.part1 && state.answers.part1[qId] === optIndex ? "checked" : "";
               const letter = String.fromCharCode(65 + optIndex); // A, B, C, D
               const rawOpt = opt !== null && opt !== undefined ? String(opt) : "";
-              const optText = rawOpt.replace(/^[A-D][.:)\/]\s*/, "");
+              const optText = stripOptionLetterPrefix(rawOpt);
 
               html += `
                           <label class="relative flex items-start p-3 cursor-pointer rounded-lg border border-gray-200 hover:bg-blue-50 hover:border-blue-300 transition-colors bg-white group">
@@ -4509,7 +5189,7 @@ ${processedHtml}${tableRefNotes}`;
                               <div class="w-6 h-6 rounded-full border border-gray-300 flex items-center justify-center mr-3 flex-shrink-0 bg-white text-gray-600 font-medium text-sm peer-checked:bg-blue-600 peer-checked:border-blue-600 peer-checked:text-white group-hover:border-blue-400 transition-all">
                                   ${letter}
                               </div>
-                              <span class="text-gray-700 text-sm leading-relaxed pt-0.5 whitespace-pre-wrap">${formatQuestionContent(optText)}</span>
+                              <span class="block min-w-0 flex-1 text-gray-700 text-sm leading-relaxed pt-0.5 whitespace-pre-wrap break-words">${formatQuestionContent(optText, { isOption: true })}</span>
                           </label>
                       `;
             });
@@ -4687,16 +5367,16 @@ ${processedHtml}${tableRefNotes}`;
             correctP1++;
           } else {
             const optAnswer = q.options && q.options[correctIdx] !== undefined
-              ? String(q.options[correctIdx]).replace(/^[A-D][.:)\/]\s*/, "")
+              ? stripOptionLetterPrefix(String(q.options[correctIdx]))
               : "";
-            let correctAnsText = `${String.fromCharCode(65 + correctIdx)}. ${formatQuestionContent(optAnswer)}`;
+            let correctAnsText = `${String.fromCharCode(65 + correctIdx)}. ${formatQuestionContent(optAnswer, { isOption: true })}`;
             if (q.explanation) {
                correctAnsText += `<br><span class="text-gray-500 italic text-xs mt-1 block font-normal">Giải thích: ${formatQuestionContent(q.explanation)}</span>`;
             }
             let userAnsText = "Chưa trả lời";
             if (state.answers.part1 && state.answers.part1[q.id] !== undefined && q.options && q.options[state.answers.part1[q.id]] !== undefined) {
-              const userOpt = String(q.options[state.answers.part1[q.id]]).replace(/^[A-D][.:)\/]\s*/, "");
-              userAnsText = `${String.fromCharCode(65 + state.answers.part1[q.id])}. ${formatQuestionContent(userOpt)}`;
+              const userOpt = stripOptionLetterPrefix(String(q.options[state.answers.part1[q.id]]));
+              userAnsText = `${String.fromCharCode(65 + state.answers.part1[q.id])}. ${formatQuestionContent(userOpt, { isOption: true })}`;
             }
             wrongAnswers.push({
               part: "Phần I",
