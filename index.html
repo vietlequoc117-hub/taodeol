@@ -2279,7 +2279,7 @@
                         <div class="space-y-5">
                             <div>
                                 <label class="block text-sm font-semibold text-gray-700 mb-1.5">Mã bài thi</label>
-                                <input type="text" id="inputExamId" class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition" placeholder="Ví dụ: abc123xyz">
+                                <input type="text" id="inputExamId" class="w-full px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition font-mono tracking-wider" placeholder="Ví dụ: A7K9M2">
                             </div>
                             <button onclick="verifyExamId()" class="w-full bg-blue-600 text-white font-bold py-3.5 rounded-xl hover:bg-blue-700 transition duration-200 shadow-md hover:shadow-lg transform hover:-translate-y-0.5 mt-4">
                                 TIẾP TỤC
@@ -2290,6 +2290,32 @@
             `;
       }
 
+      async function findExamDocById(rawExamId) {
+        let candidate = String(rawExamId || "").trim();
+        if (!candidate) return null;
+        if (candidate.includes("examId=")) {
+          try {
+            const parsedUrl = new URL(candidate);
+            const fromParam = parsedUrl.searchParams.get("examId");
+            if (fromParam) candidate = fromParam.trim();
+          } catch {
+            const m = candidate.match(/examId=([a-zA-Z0-9_-]+)/);
+            if (m) candidate = m[1];
+          }
+        }
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(candidate)) return null;
+
+        let docSnap = await window.getDoc(window.doc(window.db, "exams", candidate));
+        if (docSnap.exists()) return docSnap;
+
+        const upper = candidate.toUpperCase();
+        if (upper !== candidate) {
+          docSnap = await window.getDoc(window.doc(window.db, "exams", upper));
+          if (docSnap.exists()) return docSnap;
+        }
+        return null;
+      }
+
       async function verifyExamId() {
         const examId = document.getElementById("inputExamId").value.trim();
         if (!examId) {
@@ -2298,11 +2324,10 @@
         }
 
         try {
-          const docRef = window.doc(window.db, "exams", examId);
-          const docSnap = await window.getDoc(docRef);
-          if (docSnap.exists()) {
+          const docSnap = await findExamDocById(examId);
+          if (docSnap && docSnap.exists()) {
             const examDocData = docSnap.data();
-            state.examId = examId;
+            state.examId = docSnap.id;
             state.examOwnerId = examDocData.adminId || "";
             state.examData = ensureExamContentIntegrity(JSON.parse(examDocData.data));
             setScreen('login');
@@ -4436,6 +4461,35 @@ ${processedHtml}${tableRefNotes}`;
 
       window.handleFileUpload = handleFileUpload;
 
+      function generateShortExamId(length = 6) {
+        // 32 unambiguous uppercase alphanumeric characters (excludes 0/O and 1/I/L)
+        const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let result = "";
+        if (window.crypto && window.crypto.getRandomValues) {
+          const bytes = new Uint8Array(length);
+          window.crypto.getRandomValues(bytes);
+          for (let i = 0; i < length; i++) {
+            result += alphabet[bytes[i] % alphabet.length];
+          }
+        } else {
+          for (let i = 0; i < length; i++) {
+            result += alphabet[Math.floor(Math.random() * alphabet.length)];
+          }
+        }
+        return result;
+      }
+
+      async function generateUniqueShortExamId() {
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const candidateId = generateShortExamId(6);
+          const existingSnap = await getDoc(doc(db, "exams", candidateId));
+          if (!existingSnap.exists()) {
+            return candidateId;
+          }
+        }
+        throw new Error("Không thể tạo mã bài thi duy nhất, vui lòng thử lại.");
+      }
+
       async function saveExamToFirestore(examData, fileName, examType) {
         if (!state.isAdmin && !state.isTeacher) {
           showAlert("Bạn không có quyền tải lên đề thi.");
@@ -4444,7 +4498,8 @@ ${processedHtml}${tableRefNotes}`;
         
         try {
           const safeTitle = (fileName.replace(/\.[^/.]+$/, "").trim() || "Đề thi").slice(0, 200);
-          const docRef = await addDoc(collection(db, "exams"), {
+          const shortExamId = await generateUniqueShortExamId();
+          await setDoc(doc(db, "exams", shortExamId), {
             title: safeTitle,
             data: JSON.stringify(examData),
             adminId: state.user.uid,
@@ -4452,7 +4507,7 @@ ${processedHtml}${tableRefNotes}`;
             examType: String(examType || "3")
           });
           
-          showAlert(`Đã tải lên và xử lý file: ${fileName}\n\nĐề thi đã được lưu thành công! ID đề thi: ${docRef.id}`, () => {
+          showAlert(`Đã tải lên và xử lý file: ${fileName}\n\nĐề thi đã được lưu thành công! Mã bài thi: ${shortExamId}`, () => {
             fetchAdminExams();
           });
         } catch (error) {
@@ -5644,10 +5699,10 @@ ${processedHtml}${tableRefNotes}`;
           `;
           
           try {
-            const docRef = window.doc(window.db, "exams", examId);
-            const docSnap = await window.getDoc(docRef);
-            if (docSnap.exists()) {
+            const docSnap = await findExamDocById(examId);
+            if (docSnap && docSnap.exists()) {
               const examDocData = docSnap.data();
+              state.examId = docSnap.id;
               state.examOwnerId = examDocData.adminId || "";
               state.examData = ensureExamContentIntegrity(JSON.parse(examDocData.data));
               setScreen('login');
