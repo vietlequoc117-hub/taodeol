@@ -34,6 +34,7 @@
       import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
       import {
         getAuth,
+        onAuthStateChanged,
         signInWithPopup,
         GoogleAuthProvider,
         signOut,
@@ -55,6 +56,10 @@
 
       const app = initializeApp(firebaseConfig);
       const auth = getAuth(app);
+      let currentAuthUser = null;
+      onAuthStateChanged(auth, (user) => {
+        currentAuthUser = user || null;
+      });
       const secondaryApp = initializeApp(firebaseConfig, "teacher-creator");
       const secondaryAuth = getAuth(secondaryApp);
       const db = getFirestore(app, "ai-studio-5cf3ce3b-130b-466b-9ae9-5cf7ba3aa2ec");
@@ -2230,6 +2235,7 @@
         user: null,
         teachers: [],
         lastCreatedTeacher: null,
+        isLoadingExams: false,
         allResults: [],
         part2Track: "cs"
       };
@@ -2378,7 +2384,7 @@
         const adminButtonHtml = isVercelDeployment()
           ? ""
           : `
-                            <button onclick="adminLoginClick()" class="w-full bg-gray-800 text-white font-bold py-4 rounded-xl hover:bg-gray-900 transition duration-200 shadow-md flex items-center justify-center">
+                            <button id="btnAdminLogin" onclick="adminLoginClick()" class="w-full bg-gray-800 text-white font-bold py-4 rounded-xl hover:bg-gray-900 transition duration-200 shadow-md flex items-center justify-center">
                                 <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
                                 QUẢN TRỊ VIÊN (ADMIN)
                             </button>`;
@@ -2428,55 +2434,110 @@
         setScreen("role_selection");
       }
 
+      let isAdminLoginPending = false;
+
+      function setAdminLoginButtonLoading(loading) {
+        const btn = document.getElementById("btnAdminLogin");
+        if (!btn) return;
+        btn.disabled = loading;
+        if (loading) {
+          btn.classList.add("opacity-75", "cursor-not-allowed");
+          btn.innerHTML = `<div class="animate-spin rounded-full h-5 w-5 border-2 border-white border-t-transparent mr-2"></div>ĐANG ĐĂNG NHẬP...`;
+        } else {
+          btn.classList.remove("opacity-75", "cursor-not-allowed");
+          btn.innerHTML = `<svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>QUẢN TRỊ VIÊN (ADMIN)`;
+        }
+      }
+
+      function enterAdminDashboard(user) {
+        state.isAdmin = true;
+        state.isTeacher = false;
+        state.userRole = "admin";
+        state.user = user;
+        state.isLoadingExams = true;
+        // Enter dashboard immediately so upload UI appears on first click without waiting for old exams
+        setScreen("admin_dashboard");
+
+        if (user.email === "vietlequoc117@gmail.com" && user.emailVerified) {
+          setDoc(doc(db, "users", user.uid), {
+            role: "admin",
+            email: user.email,
+            name: (user.displayName || user.email || "Admin").slice(0, 120)
+          }).catch(() => {});
+        }
+
+        // Load teachers and exam list in parallel in the background
+        Promise.all([fetchTeachers(true), fetchAdminExams()]).catch(() => {});
+      }
+
       async function adminLoginClick() {
-        if (isVercelDeployment()) {
+        if (isVercelDeployment() || isAdminLoginPending) {
           return;
         }
+        isAdminLoginPending = true;
+        setAdminLoginButtonLoading(true);
+
         try {
+          // Reuse already-signed-in Admin session instantly (zero popup, single click)
+          const existingUser = auth.currentUser || currentAuthUser;
+          if (existingUser && existingUser.email === "vietlequoc117@gmail.com" && existingUser.emailVerified) {
+            enterAdminDashboard(existingUser);
+            return;
+          }
+          if (existingUser && existingUser.emailVerified) {
+            try {
+              const existingDoc = await getDoc(doc(db, "users", existingUser.uid));
+              if (existingDoc.exists() && existingDoc.data().role === "admin") {
+                enterAdminDashboard(existingUser);
+                return;
+              }
+            } catch (_) {}
+          }
+
           const provider = new GoogleAuthProvider();
           const result = await signInWithPopup(auth, provider);
           const user = result.user;
 
+          if (user.email === "vietlequoc117@gmail.com" && user.emailVerified) {
+            enterAdminDashboard(user);
+            return;
+          }
+
           const userDoc = await getDoc(doc(db, "users", user.uid));
-          let isAdmin = false;
-
           if (userDoc.exists() && userDoc.data().role === "admin") {
-            isAdmin = true;
-          } else if (user.email === "vietlequoc117@gmail.com" && user.emailVerified) {
-            isAdmin = true;
-            await setDoc(doc(db, "users", user.uid), {
-              role: "admin",
-              email: user.email,
-              name: (user.displayName || user.email || "Admin").slice(0, 120)
-            });
+            enterAdminDashboard(user);
+            return;
           }
 
-          if (isAdmin) {
-            state.isAdmin = true;
-            state.isTeacher = false;
-            state.userRole = "admin";
-            state.user = user;
-            await fetchTeachers(false);
-            await fetchAdminExams();
-          } else {
-            const emailLower = (user.email || "").trim().toLowerCase();
-            let isAllowedTeacher = false;
-            if (emailLower && user.emailVerified) {
-              try {
-                const tDoc = await getDoc(doc(db, "teachers", emailLower));
-                isAllowedTeacher = tDoc.exists();
-              } catch (_) {}
-            }
-            if (isAllowedTeacher) {
-              showAlert("Tài khoản của bạn được cấp quyền Giáo viên. Vui lòng chọn nút 'GIÁO VIÊN ĐĂNG NHẬP' và đăng nhập bằng email + mật khẩu được cấp.");
-            } else {
-              showAlert("Tài khoản của bạn không có quyền Quản trị viên.");
-            }
-            await signOut(auth);
+          const emailLower = (user.email || "").trim().toLowerCase();
+          let isAllowedTeacher = false;
+          if (emailLower && user.emailVerified) {
+            try {
+              const tDoc = await getDoc(doc(db, "teachers", emailLower));
+              isAllowedTeacher = tDoc.exists();
+            } catch (_) {}
           }
+          if (isAllowedTeacher) {
+            showAlert("Tài khoản của bạn được cấp quyền Giáo viên. Vui lòng chọn nút 'GIÁO VIÊN ĐĂNG NHẬP' và đăng nhập bằng email + mật khẩu được cấp.");
+          } else {
+            showAlert("Tài khoản của bạn không có quyền Quản trị viên.");
+          }
+          await signOut(auth);
         } catch (error) {
           console.error(error);
-          showAlert("Lỗi đăng nhập: " + escapeHtml(error.message));
+          const code = error && error.code ? error.code : "";
+          if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+            // Silently restore button if user closed the popup
+          } else if (code === "auth/popup-blocked") {
+            showAlert("Trình duyệt đã chặn cửa sổ đăng nhập Google. Vui lòng cho phép mở cửa sổ bật lên (popup) rồi nhấn lại.");
+          } else {
+            showAlert("Lỗi đăng nhập: " + escapeHtml(error.message || "Không xác định"));
+          }
+        } finally {
+          isAdminLoginPending = false;
+          if (state.screen === "role_selection") {
+            setAdminLoginButtonLoading(false);
+          }
         }
       }
 
@@ -2569,7 +2630,9 @@
             state.user = user;
             state.teachers = [];
             state.lastCreatedTeacher = null;
-            await fetchAdminExams();
+            state.isLoadingExams = true;
+            setScreen("admin_dashboard");
+            fetchAdminExams();
           } else {
             await signOut(auth);
             showAlert("Tài khoản này chưa được cấp quyền Giáo viên hoặc đã bị Quản trị viên thu hồi quyền.");
@@ -2826,6 +2889,8 @@
       window.removeTeacherByIndex = removeTeacherByIndex;
 
       async function fetchAdminExams() {
+        if (!state.user || !state.user.uid) return;
+        state.isLoadingExams = true;
         try {
           // Each admin or teacher only lists exams uploaded by their own UID
           const q = query(collection(db, "exams"), where("adminId", "==", state.user.uid));
@@ -2838,8 +2903,11 @@
           // Sort manually in memory to ensure latest is first without needing Firestore index
           state.adminExams.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 
+          state.isLoadingExams = false;
           setScreen("admin_dashboard");
         } catch (error) {
+          state.isLoadingExams = false;
+          if (state.screen === "admin_dashboard") render();
           console.error(error);
           showAlert("Lỗi tải danh sách đề thi: " + error.message);
         }
@@ -3007,7 +3075,16 @@
                                     <tbody class="divide-y divide-gray-200">
         `;
 
-        if (!state.adminExams || state.adminExams.length === 0) {
+        if (state.isLoadingExams && (!state.adminExams || state.adminExams.length === 0)) {
+          html += `
+                        <tr>
+                            <td colspan="5" class="py-10 text-center text-gray-500">
+                                <div class="animate-spin rounded-full h-8 w-8 border-2 border-indigo-600 border-t-transparent mx-auto mb-3"></div>
+                                Đang tải danh sách đề thi...
+                            </td>
+                        </tr>
+                    `;
+        } else if (!state.adminExams || state.adminExams.length === 0) {
           html += `
                         <tr>
                             <td colspan="5" class="py-8 text-center text-gray-500">
